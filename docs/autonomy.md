@@ -1,0 +1,84 @@
+# Phase 1 reaction pilot
+
+No environment settings are required for existing installations. The feature stays off.
+Run `npm test` for a fully offline pilot with a mocked Discord login, mocked Kindroid inference
+and an in-process PostgreSQL database. Never start a second client with a live token for testing.
+
+## One-Kin preview
+
+Use a persistent environment configuration on the intended instance. Copy the Kin's Discord
+**user ID** and server ID with Developer Mode. Replace both placeholders below. Keep exactly
+one bot key. Obtain approval for the reaction channel and each tone before use. The example
+uses Inside the Villa and illustrative preferences. A future destination alone grants no access.
+
+```dotenv
+AUTONOMY_ENABLED=true
+AUTONOMY_REACTIONS_ENABLED=true
+AUTONOMY_PAUSED=false
+AUTONOMY_DRY_RUN=true
+AUTONOMY_KINS={"BOT_USER_ID":{"group":"island","guild":"SERVER_ID","channels":["1575498734324818000"],"emoji":{"amused":"😂","warm":"😊"}}}
+```
+
+Use raw JSON for the last value. IDs must be strings. Missing flags default to disabled,
+paused or preview only. Restart to load environment changes. Invalid profiles disable all
+reactions. Remove a bot key to opt out. Channel IDs are exact, including threads.
+A channel cannot belong to both groups.
+
+| Group key | Reserved future destination | ID | Proposed phase within each 180 minutes |
+| --- | --- | --- | --- |
+| deepspace | Love and Deepspace / Between the Sips | 1543547520444272690 | 0 minutes |
+| island | Love Island / Main Villa / Inside the Villa | 1575498734324818000 | 90 minutes |
+
+Future scheduling needs independent claims keyed by guild, group and window. No scheduling runs today.
+
+Choose one approved emoji for each desired tone. Omit a tone to abstain.
+
+| Tone | Choices |
+| --- | --- |
+| celebrate | 🎉 🔥 👏 🥳 |
+| amused | 😂 🤣 😏 😄 |
+| warm | ❤️ 🥰 🫶 😊 🤍 |
+| surprised | 👀 😮 😳 🤯 |
+
+Check View Channel, Read Message History, Send Messages, Add Reactions and, for threads,
+Send Messages in Threads. Existing messaging checks still run first. No new intents.
+Preview logs `would_react` with bot ID and emoji. Preview can read reply references, but
+never adds reactions or writes to PostgreSQL. Its limits reset on restart.
+
+Only direct human mentions and same-channel replies qualify. An English cue matcher prefers
+the normal successful reply's tone, then the incoming text. It can miss sarcasm or abstain.
+A stable 20% sample per bot and message further reduces reactions. A silent reply can react
+without triggering inference. Name alone never qualifies. Multiple opted-in Kins decide independently.
+Optional work drops busy or stale opportunities. No changes to text reply retries or deduplication.
+
+## Live safeguards for a later approved rollout
+
+Apply `migrations/autonomy.sql` separately to the configured PostgreSQL database.
+It starts paused and is independent of `npm run migrate` and memory enablement.
+Live requires explicit `AUTONOMY_DRY_RUN=false`, both enable flags, `AUTONOMY_PAUSED=false`
+and an administrator setting the singleton row's paused field to false.
+Missing storage or errors prevent sending.
+
+For an emergency stop across live instances run the following with database admin access.
+
+```sql
+UPDATE autonomy_control SET paused = true WHERE singleton;
+```
+
+This blocks new reservations and is checked again before Discord submission. Already submitted
+requests cannot be recalled. Set AUTONOMY_ENABLED=false and restart to stop previews too.
+The last four attempts per Discord bot survive restarts, even failed sends. A ten-minute
+cooldown and four attempts per rolling hour apply across channels. The two-minute event age
+limit is shorter than the cooldown so duplicate events cannot outlive it. No message bodies
+are stored. Reaction errors log only stage and bot ID. Existing application logs are separate.
+
+## Conversation limits remain inactive
+
+The existing process-local guard counts alternating bot authors per channel before checking
+whether the Kin was addressed. It resets after ten minutes of inactivity or any human message,
+including unrelated chatter. Repeated messages from one bot do not advance that counter.
+This cannot enforce a total conversation duration or cooldown. Future tracking should deduplicate
+Discord message IDs across clients and scope automatic turns to a conversation, keeping a fixed
+start time and cooldown independent of incidental human messages. Test the proposed six automatic
+messages, three per Kin, three Kins, ten minutes and thirty-minute cooldown separately while always
+allowing human-initiated replies.

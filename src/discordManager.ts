@@ -17,6 +17,7 @@ import { resolveMemoryScope } from "./memoryConfig";
 import { supplementConversation } from "./memoryContext";
 import { MemoryExtractionWorker } from "./memoryExtraction";
 import { createMemoryDiagnostic, logMemoryDiagnostic } from "./memoryDiagnostics";
+import type { Reactions } from "./autonomy";
 
 //Bot back and forth (prevent infinite loop but allow for mentioning other bots in conversation)
 type BotConversationChain = {
@@ -165,7 +166,8 @@ async function canRespondToChannel(
  */
 async function createDiscordClientForBot(
   botConfig: BotConfig,
-  memory?: MemoryRuntime
+  memory?: MemoryRuntime,
+  reactions?: Reactions
 ): Promise<Client> {
   const client = new Client({
     intents: [
@@ -241,7 +243,10 @@ async function createDiscordClientForBot(
       const containsBotName = message.content.toLowerCase().includes(botUsername);
 
       // Ignore if the bot is not mentioned or referenced
-      if (!isMentioned && !containsBotName) return;
+      if (!isMentioned && !containsBotName) {
+        reactions?.offer(message);
+        return;
+      }
 
       try {
         // Show typing indicator
@@ -308,6 +313,7 @@ async function createDiscordClientForBot(
           { authorId: client.user.id, authorName: client.user.username, kind: "kin", text: aiResult.reply,
             guildId: scope.guildId, channelId: message.channel.id, timestamp: replyTimestamp, messageIds: replyIds.slice(0, 8) },
         ]);
+        reactions?.offer(message, aiResult.reply);
       } catch (error) {
         console.error(`[Bot ${botConfig.id}] Error:`, error);
         const errorMessage =
@@ -414,12 +420,12 @@ for (let i = 0; i < replyChunks.length; i++) {
  * Initialize all bots from their configurations
  * @param botConfigs - Array of bot configurations
  */
-async function initializeAllBots(botConfigs: BotConfig[], memory?: MemoryRuntime): Promise<Client[]> {
+async function initializeAllBots(botConfigs: BotConfig[], memory?: MemoryRuntime, reactions?: Reactions): Promise<Client[]> {
   console.log(`Initializing ${botConfigs.length} bots...`);
   if (memory && !memory.extractor) memory.extractor = new MemoryExtractionWorker(memory.config, memory.store);
 
   const initPromises = botConfigs.map((config) =>
-    createDiscordClientForBot(config, memory).catch((error) => {
+    createDiscordClientForBot(config, memory, reactions).catch((error) => {
       console.error(`Failed to initialize bot ${config.id}:`, error);
       return null;
     })

@@ -4,6 +4,7 @@ import { BotConfig } from "./types";
 import { createDatabase } from "./database";
 import { loadMemoryConfig } from "./memoryConfig";
 import { MemoryStore } from "./memoryStore";
+import { loadAutonomy, Reactions } from "./autonomy";
 
 dotenv.config();
 
@@ -114,13 +115,18 @@ async function main(): Promise<void> {
     const memoryRuntime = database ? { config: memoryConfig, store: new MemoryStore(database) } : undefined;
 
     // Initialize all bots
-    await initializeAllBots(botConfigs, memoryRuntime);
+    const profiles = loadAutonomy();
+    const socialDb = profiles.size && process.env.AUTONOMY_DRY_RUN === "false" && process.env.DATABASE_URL
+      ? createDatabase() : undefined;
+    const reactions = profiles.size ? new Reactions(profiles, socialDb) : undefined;
+    await initializeAllBots(botConfigs, memoryRuntime, reactions);
     console.log("All bots initialized successfully!");
 
     // Handle graceful shutdown
     process.on("SIGINT", async () => {
       console.log("\nReceived SIGINT. Shutting down...");
       await shutdownAllBots();
+      await socialDb?.end();
       await database?.end();
       process.exit(0);
     });
@@ -128,6 +134,7 @@ async function main(): Promise<void> {
     process.on("SIGTERM", async () => {
       console.log("\nReceived SIGTERM. Shutting down...");
       await shutdownAllBots();
+      await socialDb?.end();
       await database?.end();
       process.exit(0);
     });
