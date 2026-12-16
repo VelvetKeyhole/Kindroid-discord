@@ -10,7 +10,7 @@
     "watch": "tsc -w",
     "lint": "eslint src/**/*.ts",
     "lint:fix": "eslint src/**/*.ts --fix",
-    "test": "npm run build && node --test tests/autonomy.test.cjs tests/memory.test.cjs tests/memoryExtensions.test.cjs tests/memoryGovernance.test.cjs",
+    "test": "npm run build && node --test tests/activities.test.cjs tests/autonomy.test.cjs tests/memory.test.cjs tests/memoryExtensions.test.cjs tests/memoryGovernance.test.cjs",
     "memory:tools": "npm run build && node dist/memoryTools.js",
     "migrate": "npm run build && node dist/database.js"
   },
