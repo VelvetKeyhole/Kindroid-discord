@@ -70,8 +70,64 @@ test("dry run defaults to preview, deduplicates, never writes; pause blocks live
   await dry.consider(m);
   await dry.consider(m);
   await engine(allow,{...env,AUTONOMY_PAUSED:"true"}).consider(m);
-  assert.equal(log.mock.callCount(),1);
+  const outcomes = log.mock.calls.map(c=>c.arguments[2]);
+  assert.equal(outcomes.filter(x=>x==="would_react").length,1);
+  assert.ok(outcomes.includes("cooldown"));
   assert.deepEqual(m.sent,[]);
+});
+
+test("Vincent dry-run traces real discord.js reply parsing and routing without login or inference", async t => {
+  const vincent = "1549286701933789214", server = "1543388507756691548";
+  const settings = {...env, AUTONOMY_DRY_RUN:"true", AUTONOMY_KINS:JSON.stringify({
+    [vincent]:{...profile,guild:server,emoji:{amused:"😂",warm:"❤️",surprised:"👀",celebrate:"👏"}}
+  })};
+  const log = t.mock.method(console,"info",()=>{});
+  const warn = t.mock.method(console,"warn",()=>{});
+  t.mock.method(console,"log",()=>{});
+  assert.equal(loadAutonomy({...settings,AUTONOMY_KINS:"private malformed input"}).size,0);
+  assert.match(warn.mock.calls[0].arguments[0],/invalid configuration/);
+  const profiles = loadAutonomy(settings);
+  assert.deepEqual([...profiles.keys()],[vincent]);
+  const pilot = new Reactions(profiles,undefined,settings);
+  pilot.reportClients(new Set([other]));
+  t.mock.method(Client.prototype,"login",async function(){this.user={id:vincent,username:"Vincent"};});
+  t.mock.method(Client.prototype,"destroy",async()=>{});
+  t.after(shutdownAllBots);
+  const ai = t.mock.method(require("../dist/kindroidAPI"),"callKindroidAI",async()=>{throw Error()});
+  const [client] = await initializeAllBots([{id:"bot9",sharedAiCode:"mock"}],undefined,pilot);
+  const {Message} = require("discord.js");
+  const react = t.mock.method(Message.prototype,"react",async()=>{});
+  let permitted = true;
+  const mockChannel = {...message().channel,permissionsFor:()=>({has:()=>permitted})};
+  const emit = async (cue, n=0, overrides={}) => {
+    const m = new Message(client,{
+      id:String((BigInt(Date.now()-1420070400000)<<22n)+BigInt(n)), type:MessageType.Reply,
+      guild_id:server,channel_id:channel,author:{id:other,username:"fixture"},mentions:[],
+      content:"private fixture "+cue,message_reference:{channel_id:channel,message_id:"123"},
+      referenced_message:{author:{id:vincent,username:"Vincent",bot:true}}, ...overrides
+    });
+    assert.equal(m.mentions.users.size,0);
+    assert.equal(m.mentions.repliedUser.id,vincent);
+    Object.defineProperty(m,"channel",{value:mockChannel});
+    client.emit("messageCreate",m);
+    await new Promise(resolve=>setImmediate(resolve));
+  };
+  await emit("hello");
+  await emit("wow",0,{channel_id:other});
+  await emit("haha",0,{message_reference:{channel_id:channel}});
+  permitted=false;
+  await emit("thanks");
+  permitted=true;
+  // Fixed snowflake sequence to exercise the production sampler reproducibly.
+  t.mock.method(Date,"now",()=>1800000000000);
+  for(let n=0;n<100;n++) await emit("haha",n);
+  const output=log.mock.calls.map(c=>c.arguments.join(" ")).join("\n");
+  for(const reason of ["profiles_loaded","client_unmatched","client_matched","event_received",
+    "reference_path","abstained","wrong_channel","invalid_target","channel_gate_denied",
+    "sample_rejected","would_react 😂","cooldown"]) assert.ok(output.includes(reason),reason);
+  assert.doesNotMatch(output,/private fixture|private malformed|text_path/);
+  assert.equal(ai.mock.callCount(),0);
+  assert.equal(react.mock.callCount(),0);
 });
 
 test("persistent pause, simultaneous duplicates, restart, ten minute cooldown and rolling hourly cap", async t => {

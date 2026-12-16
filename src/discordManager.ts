@@ -223,8 +223,12 @@ async function createDiscordClientForBot(
       }
     }
 
+    reactions?.trace(message, "event_received");
     enqueueConversation(`${botConfig.id}:${message.channel.id}`, async () => {
-      if (!(await canRespondToChannel(message.channel))) return;
+      if (!(await canRespondToChannel(message.channel))) {
+        reactions?.trace(message, "channel_gate_denied");
+        return;
+      }
 
       // Handle DMs differently from server messages
       if (message.channel.type === ChannelType.DM) {
@@ -244,10 +248,12 @@ async function createDiscordClientForBot(
 
       // Ignore if the bot is not mentioned or referenced
       if (!isMentioned && !containsBotName) {
+        reactions?.trace(message, "reference_path");
         reactions?.offer(message);
         return;
       }
 
+      reactions?.trace(message, "text_path");
       try {
         // Show typing indicator
         if (
@@ -283,6 +289,7 @@ async function createDiscordClientForBot(
 
         // If rate limited, silently ignore
         if (aiResult.type === "rate_limited") {
+          reactions?.trace(message, "text_rate_limited");
           return;
         }
 
@@ -315,6 +322,7 @@ async function createDiscordClientForBot(
         ]);
         reactions?.offer(message, aiResult.reply);
       } catch (error) {
+        reactions?.trace(message, "text_failed");
         console.error(`[Bot ${botConfig.id}] Error:`, error);
         const errorMessage =
           "Beep boop, something went wrong. Please contact the Kindroid owner if this keeps up!";
@@ -440,6 +448,7 @@ async function initializeAllBots(botConfigs: BotConfig[], memory?: MemoryRuntime
     `Successfully initialized ${successfulBots.length} out of ${botConfigs.length} bots`
   );
 
+  reactions?.reportClients(new Set(successfulBots.map(client => client.user?.id)));
   return successfulBots;
 }
 

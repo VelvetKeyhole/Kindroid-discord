@@ -30,7 +30,11 @@ const id = (v: unknown) => typeof v === "string" && /^[1-9]\d{16,19}$/.test(v);
 
 export function loadAutonomy(env = process.env): Map<string, Profile> {
   const profiles = new Map<string, Profile>();
-  if (env.AUTONOMY_ENABLED !== "true" || env.AUTONOMY_REACTIONS_ENABLED !== "true") return profiles;
+  const preview = env.AUTONOMY_DRY_RUN !== "false";
+  if (env.AUTONOMY_ENABLED !== "true" || env.AUTONOMY_REACTIONS_ENABLED !== "true") {
+    if (preview && env.AUTONOMY_KINS) console.info("[autonomy] disabled_by_flags");
+    return profiles;
+  }
   try {
     const owners = new Map<string, string>();
     for (const [group, data] of Object.entries(groups)) owners.set(data.futureChannel, group);
@@ -48,6 +52,8 @@ export function loadAutonomy(env = process.env): Map<string, Profile> {
       }
       profiles.set(bot, p);
     }
+    if (preview) console.info("[autonomy] dry_run", profiles.size ? "profiles_loaded" : "no_profiles",
+      profiles.size, env.AUTONOMY_PAUSED === "false" ? "enabled" : "paused");
     return profiles;
   } catch {
     console.warn("[autonomy] invalid configuration; reactions disabled");
@@ -81,6 +87,27 @@ export class Reactions {
   constructor(private profiles: Map<string, Profile>, private db?: Database,
     private env = process.env, private selected = sample) {}
 
+  reportClients(ids: Set<string | undefined>) {
+    if (this.env.AUTONOMY_DRY_RUN === "false") return;
+    for (const bot of this.profiles.keys()) {
+      console.info("[autonomy]", bot, ids.has(bot) ? "client_matched" : "client_unmatched");
+    }
+  }
+
+  // Only human guild mentions and potential replies for opted-in clients.
+  // Never log message data, author IDs, channel IDs or environment values.
+  trace(m: Message, reason: string) {
+    if (this.env.AUTONOMY_DRY_RUN === "false" || !m.guildId || m.author.bot || m.webhookId) return;
+    const bot = m.client.user?.id;
+    const profile = bot && this.profiles.get(bot);
+    if (!profile) return;
+    const mentioned = m.mentions.users.has(bot);
+    const target = m.mentions.repliedUser?.id;
+    if (!mentioned && (m.type !== MessageType.Reply || (target && target !== bot))) return;
+    if (!mentioned && !target && (m.guildId !== profile.guild || !profile.channels.includes(m.channelId))) return;
+    console.info("[autonomy]", bot, reason);
+  }
+
   offer(message: Message, reply = "") {
     // Never await optional work in the conversation queue.
     void this.consider(message, reply).catch(() => console.warn("[autonomy] reaction failed"));
@@ -94,17 +121,21 @@ export class Reactions {
   async consider(m: Message, reply = "") {
     const bot = m.client.user?.id;
     const p = bot && this.profiles.get(bot);
-    if (!bot || !p || this.paused() || this.busy.has(bot) || m.guildId !== p.guild ||
-        !p.channels.includes(m.channelId) || m.author.bot || m.webhookId || m.system ||
-        ![MessageType.Default, MessageType.Reply].includes(m.type)) return;
+    if (!bot || !p || m.author.bot || m.webhookId || !m.guildId) return;
+    if (this.paused()) return this.trace(m, "paused");
+    if (this.busy.has(bot)) return this.trace(m, "busy");
+    if (m.guildId !== p.guild) return this.trace(m, "wrong_guild");
+    if (!p.channels.includes(m.channelId)) return this.trace(m, "wrong_channel");
+    if (m.system || ![MessageType.Default, MessageType.Reply].includes(m.type)) return this.trace(m, "unsupported_type");
 
     const direct = m.mentions.users.has(bot) && (m.content.includes("<@" + bot + ">") || m.content.includes("<@!" + bot + ">"));
     if (!direct && (m.type !== MessageType.Reply || m.reference?.channelId !== m.channelId ||
-        !m.reference.messageId || (m.mentions.repliedUser && m.mentions.repliedUser.id !== bot))) return;
+        !m.reference.messageId || (m.mentions.repliedUser && m.mentions.repliedUser.id !== bot))) return this.trace(m, "invalid_target");
     const emoji = choose(p, m.content, reply);
-    if (!emoji || !this.selected(bot, m.id)) return;
+    if (!emoji) return this.trace(m, m.content || reply ? "abstained" : "empty_content");
+    if (!this.selected(bot, m.id)) return this.trace(m, "sample_rejected");
     const fresh = () => Date.now() - m.createdTimestamp < 120_000 && m.createdTimestamp <= Date.now() + 5000;
-    if (!fresh() || !m.inGuild()) return;
+    if (!fresh() || !m.inGuild()) return this.trace(m, "stale_or_unavailable");
     if (!m.channel.permissionsFor(bot)?.has([P.ViewChannel, P.ReadMessageHistory, P.AddReactions])) {
       console.info("[autonomy]", bot, "missing_permission");
       return;
@@ -113,12 +144,14 @@ export class Reactions {
     this.busy.add(bot);
     let stage = "reference";
     try {
-      if (!direct && !m.mentions.repliedUser && (await m.fetchReference()).author.id !== bot) return;
-      if (this.paused() || !fresh()) return;
+      if (!direct && !m.mentions.repliedUser && (await m.fetchReference()).author.id !== bot) return this.trace(m, "reference_mismatch");
+      if (this.paused()) return this.trace(m, "paused");
+      if (!fresh()) return this.trace(m, "stale_or_unavailable");
       if (this.env.AUTONOMY_DRY_RUN !== "false") {
         const now = Date.now();
         const recent = (this.preview.get(bot) ?? []).filter(t => now - t < 3600000);
-        if (recent.length >= 4 || (recent.length && now - recent[0] < 600000)) return;
+        if (recent.length >= 4) return this.trace(m, "hourly_limit");
+        if (recent.length && now - recent[0] < 600000) return this.trace(m, "cooldown");
         this.preview.set(bot, [now, ...recent]);
         console.info("[autonomy]", bot, "would_react", emoji);
         return;
