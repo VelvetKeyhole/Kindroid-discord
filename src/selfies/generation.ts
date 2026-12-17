@@ -66,25 +66,34 @@ async function edit(prompt:string,images:Buffer[],record:(usage?:Usage)=>void) {
   return bytes;
 }
 
-// Global lock serializes budget check + reservation. An ambiguous failure stays
-// charged. Pending calls count towards the failure ceiling after a worker crash.
+export class ReservationDenied extends Error {}
+
+// Serialize eligibility + reservation. No elapsed-time or previous-failure gates.
 export async function reserve(db:Database,req:SelfieRequest) {
   return transaction(db,async()=>{
-    await db.query("SELECT singleton FROM selfie_private.control WHERE singleton FOR UPDATE");
+    const {rows:[control]}=await db.query("SELECT paused,reserve_cents FROM selfie_private.control WHERE singleton FOR UPDATE");
+    if(!control) throw new ReservationDenied("Pilot controls are missing.");
+    if(control.paused) throw new ReservationDenied("The selfie pilot is paused.");
+    if(control.reserve_cents!==25) throw new ReservationDenied("The $0.25 reservation is misconfigured.");
+    const {rows:[state]}=await db.query(`
+      SELECT EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND revision=$2
+        AND generation_revision=revision) AS approved,
+        (SELECT count(*)=3 FROM selfie_private.refs WHERE bot_id=$1 AND retired_at IS NULL) AS ready,
+        EXISTS(SELECT FROM selfie_private.requests WHERE request_id=$3) AS duplicate,
+        EXISTS(SELECT FROM selfie_private.requests WHERE bot_id=$1 AND status='pending') AS pending,
+        (SELECT coalesce(sum(reserved_cents),0) FROM selfie_private.requests) AS reserved`,
+      [req.bot,req.revision,req.requestId]);
+    if(!state.approved) throw new ReservationDenied("The reference revision is not approved for generation.");
+    if(!state.ready) throw new ReservationDenied("An active face, body or angle reference is missing.");
+    if(state.duplicate) throw new ReservationDenied("This Discord request was already processed.");
+    if(state.pending) throw new ReservationDenied("A previous request for this Kin is still pending. Check /selfie-cost.");
+    if(!(Number(state.reserved)+control.reserve_cents<=pilotCents))
+      throw new ReservationDenied("The $2 lifetime budget cannot cover another $0.25 reservation. Check /selfie-cost.");
     const result=await db.query(`
       INSERT INTO selfie_private.requests(request_id,bot_id,revision,reserved_cents,model,quality,dimensions)
-      SELECT $1,i.bot_id,i.revision,c.reserve_cents,$5,$6,$7 FROM selfie_private.control c,selfie_private.identities i
-      WHERE c.singleton AND NOT c.paused AND c.reserve_cents>=25
-        AND (SELECT coalesce(sum(reserved_cents),0) FROM selfie_private.requests)+c.reserve_cents<=$4
-        AND i.bot_id=$2 AND i.revision=$3 AND i.generation_revision=i.revision
-        AND EXISTS(SELECT FROM selfie_private.refs WHERE bot_id=$2 AND slot='face' AND retired_at IS NULL)
-        AND NOT EXISTS(SELECT FROM selfie_private.requests WHERE bot_id=$2
-          AND created_at>now()-make_interval(secs=>c.cooldown_seconds))
-        AND (SELECT count(*)<c.daily_count AND coalesce(sum(reserved_cents),0)+c.reserve_cents<=c.daily_cents
-          AND count(*) FILTER(WHERE status<>'complete')<c.failure_limit
-          FROM selfie_private.requests WHERE created_at>now()-interval '24 hours')
-      ON CONFLICT DO NOTHING RETURNING request_id`,[req.requestId,req.bot,req.revision,pilotCents,settings.model,settings.quality,settings.size]);
-    check(result.rows.length===1,"Generation not authorized");
+      VALUES ($1,$2,$3,$4,$5,$6,$7)
+      ON CONFLICT DO NOTHING RETURNING request_id`,[req.requestId,req.bot,req.revision,control.reserve_cents,settings.model,settings.quality,settings.size]);
+    if(!result.rows.length) throw new ReservationDenied("This Discord request was already processed.");
   });
 }
 

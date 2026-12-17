@@ -3,7 +3,7 @@ import {readFile} from "node:fs/promises";
 import {createDatabase} from "../database";
 import {check,readReference,slots} from "./registry";
 import type {Pool} from "pg";
-import {generateSelfie, perspectives, SelfieRequest} from "./generation";
+import {generateSelfie, perspectives, ReservationDenied, SelfieRequest} from "./generation";
 import {spendingReport} from "./accounting";
 
 const vincent = "1549286701933789214";
@@ -50,8 +50,8 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
   } catch (error) {
     await i.editReply({content:error instanceof Error && error.message==="Image access denied"
       ? "OpenAI denied image access. Check project permissions and model access. No automatic retry."
-      : error instanceof Error && error.message==="Generation not authorized"
-      ? "No image requested. Check the pilot pause, approval, cooldown or budget."
+      : error instanceof ReservationDenied
+      ? "No image requested. "+error.message
       : "Selfie unavailable. No automatic retry."});
   }
 }

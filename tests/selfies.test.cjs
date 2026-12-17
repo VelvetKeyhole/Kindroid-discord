@@ -100,18 +100,18 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await assert.rejects(reserve(db,req));
   // Only this disposable database is opened for accounting checks.
   await db.exec("UPDATE selfie_private.control SET paused=false,daily_count=5,daily_cents=25,reserve_cents=25");
-  await assert.rejects(reserve(db,req)); // no approved revision
+  await assert.rejects(reserve(db,req),/not approved/);
   await db.exec("UPDATE selfie_private.identities SET generation_revision=revision");
   await assert.rejects(generateSelfie(db,key,bot,req),/disabled/);
   assert.equal(network.mock.callCount(),0);
   await reserve(db,req);
-  await assert.rejects(reserve(db,{...req,requestId:other}));
-  await db.exec("UPDATE selfie_private.requests SET status='complete',created_at=now()-interval '2 hours'");
-  await assert.rejects(reserve(db,{...req,requestId:other})); // budget
-  await db.exec("UPDATE selfie_private.control SET daily_cents=100");
-  await assert.rejects(reserve(db,req)); // duplicate
+  await assert.rejects(reserve(db,{...req,requestId:other}),/pending/);
+  await db.exec("UPDATE selfie_private.requests SET status='complete'");
+  await assert.rejects(reserve(db,req),/already processed/);
+  await reserve(db,{...req,requestId:other}); // immediately, despite legacy daily and cooldown values
+  await db.query("DELETE FROM selfie_private.requests WHERE request_id=$1",[other]);
   await db.exec("UPDATE selfie_private.requests SET created_at=now()-interval '2 days',reserved_cents=176");
-  await assert.rejects(reserve(db,{...req,requestId:other})); // lifetime budget survives daily reset
+  await assert.rejects(reserve(db,{...req,requestId:other}),/lifetime budget/);
   await db.exec("UPDATE selfie_private.requests SET reserved_cents=175");
   await reserve(db,{...req,requestId:other}); // exactly $2
   await admin().change(retire);
@@ -130,7 +130,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     network.mock.mockImplementation(async()=>({status:403,ok:false}));
     await assert.rejects(generateSelfie(db,key,vincent,request),/access denied/);
     assert.equal((await db.query("SELECT reserved_cents FROM selfie_private.requests")).rows[0].reserved_cents,25);
-    await db.exec("UPDATE selfie_private.requests SET created_at=now()-interval '2 days'");
+    // A failed attempt stays reserved but does not block a fresh request.
     network.mock.mockImplementation(async(_,options)=>{
       assert.equal(options.body.getAll("image[]").length,3);
       return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}],
