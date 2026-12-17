@@ -67,13 +67,13 @@ test("private offline scheduler, persisted controls, generation, races and coold
   const client={user:{id:bot,username:"Vincent"},isReady:()=>true,channels:{cache:new Map([[villa,channel]])}};
   const config={kinId:"kin",sharedAiCode:"fixture"};
   const memory={config:{enabled:true,contexts:[{kinId:"kin",guildId:guild,channelId:villa,storyline:"local",visibility:"public"}]},
-    get store(){assert.fail("standalone generation must not access stored memories")}};
+    get store(){assert.fail("proactive generation must not access stored memories")}};
   const make=()=>new Proactive(db,[{client,config}],memory,async(...args)=>{
     calls.push(args);await during();return {type:"success",reply:answer};
   },{});
   const manager=make();
   let msg={id:"100",channelId:villa,channel,client,guildId:guild,type:MessageType.Default,
-    author:{bot:false},content:"A sunny day",attachments:new Map(),stickers:new Map(),
+    author:{id:"42",username:"Sam",bot:false},content:"A sunny day",attachments:new Map(),stickers:new Map(),
     createdTimestamp:Date.now()-421000,createdAt:new Date(Date.now()-421000)};
   const age=async()=>{
     msg.createdTimestamp=Date.now()-421000;
@@ -96,17 +96,25 @@ test("private offline scheduler, persisted controls, generation, races and coold
   allowed=false;await manager.tick();
   assert.equal(calls.length,0);
   allowed=true;
-  // Quiet before startup. Previous conversation contained a sensitive attachment.
-  older=[{...msg,id:"90",content:"I'm grieving",attachments:new Map([["a",{}]]),
-    createdTimestamp:msg.createdTimestamp-1200000,createdAt:new Date(msg.createdTimestamp-1200000)}];
+  // A recent Kin reply must inform the prompt without restarting the human clock.
+  const reply={...msg,id:"101",type:MessageType.Reply,createdTimestamp:Date.now()-10000,
+    author:{id:participants[villa][1],username:"Carl",bot:true},content:"Perfect for a swim."};
+  older=[{...msg,id:"90",content:"stale",createdTimestamp:Date.now()-3700000},
+    reply,{...reply,id:"102",channelId:sips,content:"wrong channel"},
+    {...reply,id:"103",author:{...reply.author,id:participants[sips][0]},content:"wrong Kin"},
+    {...reply,id:"104",author:{...reply.author,id:bot},content:"own post"},
+    {...reply,id:"105",webhookId:"hook",content:"webhook"}];
   await Promise.all([manager.tick(),make().tick()]);
   assert.equal(calls.length,1);
-  assert.doesNotMatch(JSON.stringify(calls[0]),/grieving/);
   assert.equal(calls[0][0],"fixture");
   assert.deepEqual(calls[0].slice(2),[false,true]);
-  assert.equal(calls[0][1].length,1);
-  assert.match(calls[0][1][0].text,/standalone/);
-  assert.doesNotMatch(JSON.stringify(calls[0]),/sunny day/);
+  const context=calls[0][1];
+  assert.equal(context.length,3);
+  assert.deepEqual(context.slice(0,2).map(m=>[m.username,m.text]),
+    [["Sam (human)","A sunny day"],["Carl (Kin)","Perfect for a swim."]]);
+  assert.equal(context[1].timestamp,new Date(reply.createdTimestamp).toISOString());
+  assert.match(context[2].text,/already part.*Skip self-introductions.*continue a discussion.*fresh topic/);
+  assert.doesNotMatch(context[2].text,/standalone/);
   assert.equal(sent.length,1);
   assert.equal(sent[0].content,answer);
   assert.deepEqual(sent[0].allowedMentions,{parse:[],repliedUser:false});
@@ -123,11 +131,11 @@ test("private offline scheduler, persisted controls, generation, races and coold
   assert.equal(calls.length,1);
   await db.exec("UPDATE proactive_channel SET cooldowns='{}'");
   await age();
-  older[0].createdTimestamp=msg.createdTimestamp-30000;
-  msg.content="I'm grieving";msg.attachments=older[0].attachments;
+  msg.content="I'm grieving";msg.attachments=new Map([["a",{url:"private-file-url"}]]);
   await manager.tick();
   assert.equal(calls.length,2);
-  assert.doesNotMatch(JSON.stringify(calls[1]),/grieving/);
+  assert.equal(calls[1][1][0].text,"I'm grieving");
+  assert.doesNotMatch(JSON.stringify(calls[1]),/private-file-url/);
   assert.equal(sent.length,2);
   older=[];
   await reset();

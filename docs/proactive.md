@@ -24,8 +24,11 @@ the sending Kin enters a 60-minute cooldown. Uncertain sends reserve one
 additional minute. A bot must belong to only one channel roster.
 
 Only human messages now advance `human_id`. No conversation text is stored in these tables.
-Standalone generation uses the selected Kin's identity and approved setting.
-No conversation excerpts or stored memories enter its prompt. Phase 3 never submits
+Each generation reuses the channel history check for up to eight recent human
+and other approved Kin messages from the past hour, in chronological order.
+Only speaker labels, timestamps and text are included, up to 500 characters per
+message and 2,400 total. Files, quoted reply targets and stored memory records
+are excluded. Bot messages never advance the inactivity clock. Phase 3 never submits
 memory extraction jobs. It requests generation with the optional filter off and
 does not review dialogue topics or style. Discord mention parsing is disabled on
 every part. Long responses share one opportunity and use distinct enforced nonces.
