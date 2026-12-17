@@ -102,6 +102,12 @@ test("private offline scheduler, persisted controls, generation, races and coold
   msg.content="A sunny day";
   for(answer of ["SKIP","What does Vincent think?","What do you think <@123>?","How about a private chat?"]){
     await reset();await manager.tick();
+    const {rows:[state]}=await db.query(`SELECT consumed, available_at<=now() AS ready,
+      cooldowns='{}'::jsonb AS free FROM proactive_channel WHERE channel_id=$1`,[villa]);
+    assert.deepEqual(state,{consumed:true,ready:true,free:true});
+    const prior=calls.length;
+    await manager.tick();
+    assert.equal(calls.length,prior);
   }
   answer="Which herb would you plant first?";
   await reset();during=async()=>manager.observe({...msg,id:String(Number(msg.id)+2)});
@@ -113,4 +119,14 @@ test("private offline scheduler, persisted controls, generation, races and coold
   await manager.tick();
   assert.equal(calls.length,9);
   assert.equal(sent.length,2);
+  // New human activity can qualify after a cancelled generation, without resetting locks.
+  during=async()=>{};
+  await manager.observe(msg);
+  await age();
+  channel.send=async()=>{throw Error("unknown delivery result")};
+  await manager.tick();
+  assert.equal(calls.length,10);
+  const {rows:[held]}=await db.query(`SELECT available_at>now()+interval '30 minutes' AS channel,
+    (cooldowns->>$1)::timestamptz>now()+interval '4 hours' AS kin FROM proactive_channel WHERE channel_id=$2`,[bot,villa]);
+  assert.deepEqual(held,{channel:true,kin:true});
 });

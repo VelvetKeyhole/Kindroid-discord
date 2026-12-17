@@ -31,7 +31,7 @@ const unsafe = (text: string) => sensitiveContext(text) ||
 
 // Each bot belongs to exactly one channel. Lock that channel before drawing a winner.
 // Consume before inference, including skips and uncertain failures. A fresh human
-// event is the only way to rearm. The extra minute covers generation and dispatch.
+// event is the only way to rearm. Only a Discord send needs a cooldown.
 const claim = `
   WITH due AS (
     SELECT * FROM proactive_channel WHERE channel_id=$1 AND NOT consumed
@@ -43,9 +43,7 @@ const claim = `
     WHERE coalesce((cooldowns->>bot)::timestamptz,'-infinity') <= now()
     ORDER BY (bot=last_bot), random() LIMIT 1
   )
-  UPDATE proactive_channel c SET consumed=true, last_bot=winner.bot,
-    available_at=now()+interval '31 minutes',
-    cooldowns=c.cooldowns || jsonb_build_object(winner.bot,now()+interval '241 minutes')
+  UPDATE proactive_channel c SET consumed=true, last_bot=winner.bot
   FROM winner WHERE c.channel_id=$1 RETURNING c.human_id::text AS anchor, winner.bot`;
 
 export class Proactive {
@@ -190,7 +188,7 @@ export class Proactive {
         window.some(m=>m.content.trim().toLowerCase()===text.toLowerCase())) return "output_rejected";
     stage("final_check");
     const latest = await this.idleWindow(ch,anchor);
-    if (!latest || latest[0].id !== window[0].id || !await this.current(id,anchor) || this.channel(account,id)!==ch ||
+    if (!latest || latest[0].id !== window[0].id || !await this.current(id,anchor,bot) || this.channel(account,id)!==ch ||
         Date.now()-started>45000) return "send_cancelled";
     stage("discord_send");
     const sent = await ch.send({content:text,allowedMentions:{parse:[],repliedUser:false},nonce:anchor,enforceNonce:true});
@@ -210,10 +208,18 @@ export class Proactive {
     if (last?.id === anchor && Date.now()-last.createdTimestamp >= idleMinutes*60000) return messages;
   }
 
-  private async current(id: string, anchor: string) {
-    const {rows} = await this.db.query(`SELECT 1 FROM proactive_channel WHERE channel_id=$1
-      AND human_id=$2 AND consumed AND EXISTS (SELECT FROM proactive_control WHERE singleton AND NOT paused)`,
-    [id,anchor]);
+  private async current(id: string, anchor: string, sendingBot?: string) {
+    const guard = `WHERE channel_id=$1 AND human_id=$2 AND consumed
+      AND EXISTS (SELECT FROM proactive_control WHERE singleton AND NOT paused)`;
+    // Reserve atomically at dispatch, not selection. Retain a conservative buffer
+    // for an uncertain Discord result until a confirmed send sets exact deadlines.
+    const {rows} = sendingBot ? await this.db.query(`UPDATE proactive_channel
+      SET available_at=now()+interval '31 minutes',
+          cooldowns=cooldowns || jsonb_build_object($3::text,now()+interval '241 minutes')
+      ${guard} AND last_bot=$3 AND available_at<=now()
+        AND coalesce((cooldowns->>$3::text)::timestamptz,'-infinity')<=now()
+      RETURNING 1`,[id,anchor,sendingBot])
+      : await this.db.query(`SELECT 1 FROM proactive_channel ${guard}`,[id,anchor]);
     return !this.stopped && rows.length===1 && BigInt(this.latest.get(id) ?? "0")<=BigInt(anchor);
   }
 }

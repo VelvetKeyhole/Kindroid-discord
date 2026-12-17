@@ -20,6 +20,8 @@ newer human message and uses its original Discord timestamp. It never reopens a
 consumed message. The scheduler verifies the last human message ID and timestamp
 before inference and again before sending. An opportunity
 is consumed before the single generation attempt, including abstentions and failures.
+Selection and generation alone do not start cooldowns. The scheduler reserves
+the channel and Kin at the final pre-send check.
 It requires new human activity and another 7 minutes of silence to rearm. Successful
 sends start a 30-minute channel cooldown (at most two per hour) and four-hour Kin limit. Uncertain attempts
 reserve one additional minute. A bot must belong to only one channel roster.
