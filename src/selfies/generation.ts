@@ -1,3 +1,4 @@
+import {accounting,pilotCents,settings,Usage} from "./accounting";
 import type {Database} from "../database";
 import {check,readReference,slots,transaction} from "./registry";
 
@@ -18,17 +19,17 @@ export interface SelfieRequest {
 }
 
 const pilotBot="1549286701933789214";
-const pilotCents=200;
+
 class AccessDenied extends Error {}
 
-async function edit(prompt:string,images:Buffer[]) {
+async function edit(prompt:string,images:Buffer[],record:(usage?:Usage)=>void) {
   const key=process.env.OPENAI_API_KEY;
   check(key && images.length===3);
   const body=new FormData();
-  body.set("model","gpt-image-2.6-sunburst");
+  body.set("model",settings.model);
   body.set("prompt",prompt);
-  body.set("size","1024x1024");
-  body.set("quality","medium");
+  body.set("size",settings.size);
+  body.set("quality",settings.quality);
   body.set("n","1");
   body.set("output_format","png");
   images.forEach((bytes,i)=>body.append("image[]",new Blob([new Uint8Array(bytes)],{type:"image/jpeg"}),i+".jpg"));
@@ -37,7 +38,8 @@ async function edit(prompt:string,images:Buffer[]) {
   });
   if(response.status===401 || response.status===403) throw new AccessDenied("Image access denied");
   check(response.ok);
-  const result=await response.json() as {data?:{b64_json?:string}[]};
+  const result=await response.json() as {usage?:Usage;data?:{b64_json?:string}[]};
+  record(result.usage);
   const encoded=result.data?.[0]?.b64_json;
   check(encoded && encoded.length<=14_000_000);
   const bytes=Buffer.from(encoded,"base64");
@@ -51,8 +53,8 @@ export async function reserve(db:Database,req:SelfieRequest) {
   return transaction(db,async()=>{
     await db.query("SELECT singleton FROM selfie_private.control WHERE singleton FOR UPDATE");
     const result=await db.query(`
-      INSERT INTO selfie_private.requests(request_id,bot_id,revision,reserved_cents)
-      SELECT $1,i.bot_id,i.revision,c.reserve_cents FROM selfie_private.control c,selfie_private.identities i
+      INSERT INTO selfie_private.requests(request_id,bot_id,revision,reserved_cents,model,quality,dimensions)
+      SELECT $1,i.bot_id,i.revision,c.reserve_cents,$5,$6,$7 FROM selfie_private.control c,selfie_private.identities i
       WHERE c.singleton AND NOT c.paused AND c.reserve_cents>=25
         AND (SELECT coalesce(sum(reserved_cents),0) FROM selfie_private.requests)+c.reserve_cents<=$4
         AND i.bot_id=$2 AND i.revision=$3 AND i.generation_revision=i.revision
@@ -62,7 +64,7 @@ export async function reserve(db:Database,req:SelfieRequest) {
         AND (SELECT count(*)<c.daily_count AND coalesce(sum(reserved_cents),0)+c.reserve_cents<=c.daily_cents
           AND count(*) FILTER(WHERE status<>'complete')<c.failure_limit
           FROM selfie_private.requests WHERE created_at>now()-interval '24 hours')
-      ON CONFLICT DO NOTHING RETURNING request_id`,[req.requestId,req.bot,req.revision,pilotCents]);
+      ON CONFLICT DO NOTHING RETURNING request_id`,[req.requestId,req.bot,req.revision,pilotCents,settings.model,settings.quality,settings.size]);
     check(result.rows.length===1,"Generation not authorized");
   });
 }
@@ -83,6 +85,8 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
     Object.prototype.hasOwnProperty.call(expressions,req.expression));
   await reserve(db,req);
   const images:Buffer[]=[];
+  let usage=accounting();
+  let status="failed";
   try {
     for (const slot of slots) {
       const bytes=await readReference(db,key,req.bot,slot);
@@ -95,13 +99,21 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
       "identity and distinctive features. Use image two for body proportions and image three for facial angles. "+
       "Use a relaxed candid pose and clothing consistent with the references and setting. "+
       "Appearance notes: "+profile.appearance+" "+profile.features;
-    const attachment=await edit(prompt,images);
+    const attachment=await edit(prompt,images,value=>{usage=accounting(value);});
+    status="complete";
     await approved(db,req);
-    await db.query("UPDATE selfie_private.requests SET status='complete' WHERE request_id=$1",[req.requestId]);
     return {attachment,name:"selfie.png"};
   } catch (error) {
-    await db.query("UPDATE selfie_private.requests SET status='failed' WHERE request_id=$1",[req.requestId]);
     if(error instanceof AccessDenied) throw error;
     throw Error("Selfie unavailable");
-  } finally { images.forEach(bytes=>bytes.fill(0)); }
+  } finally {
+    images.forEach(bytes=>bytes.fill(0));
+    // Never release the committed reservation if accounting fails.
+    try {
+      await db.query(`UPDATE selfie_private.requests SET status=$2,input_text_tokens=$3,
+        input_image_tokens=$4,output_image_tokens=$5,estimated_usd_micros=$6,usage_status=$7
+        WHERE request_id=$1`,[req.requestId,status,usage.text,usage.image,usage.output,usage.micros,
+        usage.micros===null?"usage_unavailable":"estimated"]);
+    } catch { console.warn("[selfie] accounting write failed; reservation retained"); }
+  }
 }

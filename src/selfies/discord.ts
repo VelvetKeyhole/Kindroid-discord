@@ -4,9 +4,12 @@ import {createDatabase} from "../database";
 import {check,readReference,slots} from "./registry";
 import type {Pool} from "pg";
 import {generateSelfie, SelfieRequest} from "./generation";
+import {spendingReport} from "./accounting";
 
 const vincent = "1549286701933789214";
 const server="1543388507756691548";
+const costCommand=new SlashCommandBuilder().setName("selfie-cost")
+  .setDescription("View private pilot estimates and remaining reservations").setDefaultMemberPermissions(0);
 export const selfieCommand = new SlashCommandBuilder().setName("selfie")
   .setDescription("Request a private Vincent selfie").setDefaultMemberPermissions(0)
   .addStringOption(o=>o.setName("scene").setDescription("Setting").addChoices(
@@ -16,13 +19,18 @@ export const selfieCommand = new SlashCommandBuilder().setName("selfie")
 
 export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key:Buffer,
   admins:ReadonlySet<string>) {
-  if (i.commandName!=="selfie" || i.client.user.id!==vincent || i.applicationId!==vincent) return;
+  if (!["selfie","selfie-cost"].includes(i.commandName) || i.client.user.id!==vincent || i.applicationId!==vincent) return;
   if (i.guildId!==server || i.channelId!=="1575498734324818000" ||
       !admins.has(i.user.id) || !i.memberPermissions?.has("Administrator") || i.user.bot) {
     await i.reply({content:"This pilot is restricted.",flags:MessageFlags.Ephemeral});
     return;
   }
   await i.deferReply({flags:MessageFlags.Ephemeral});
+  if(i.commandName==="selfie-cost"){
+    const content=await spendingReport(pool).catch(()=>"Accounting unavailable. No image requested.");
+    await i.editReply({content,allowedMentions:{parse:[]}});
+    return;
+  }
   try {
     const db=await pool.connect();
     let file;
@@ -80,11 +88,18 @@ export async function startSelfiePilot(clients:Client[]) {
       : await guild.commands.create(definition);
     const verified=await guild.commands.fetch(command.id,{force:true});
     check(verified.applicationId===vincent && verified.defaultMemberPermissions?.bitfield===0n);
+    let costId:string|undefined;
     client.on("interactionCreate",i=>{
-      if(i.isChatInputCommand() && i.commandId===command.id)
+      if(i.isChatInputCommand() && (i.commandId===command.id || i.commandId===costId))
         void handleSelfie(i,pool,key,admins).catch(()=>console.warn("[selfie] interaction failed"));
     });
     console.info("[selfie] Vincent admin command registered");
+    try {
+      const cost=await guild.commands.create(costCommand.toJSON());
+      check(cost.applicationId===vincent && cost.defaultMemberPermissions?.bitfield===0n);
+      costId=cost.id;
+      console.info("[selfie] admin cost command registered");
+    } catch { console.warn("[selfie] cost command unavailable"); }
   } catch {
     key.fill(0);
     await pool.end();

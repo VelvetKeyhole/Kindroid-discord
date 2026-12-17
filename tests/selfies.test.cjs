@@ -8,6 +8,7 @@ const {PGlite}=require("@electric-sql/pglite");
 const sharp=require("sharp");
 const {ReferenceAdmin}=require("../dist/selfies/registry");
 const {generateSelfie,reserve}=require("../dist/selfies/generation");
+const {accounting,spendingReport}=require("../dist/selfies/accounting");
 
 test("private Vincent command binds revision 3 and returns only the generated attachment",async t=>{
   const {handleSelfie}=require("../dist/selfies/discord");
@@ -28,6 +29,11 @@ test("private Vincent command binds revision 3 and returns only the generated at
     kind:"explicit",scene:"kitchen",expression:"neutral"});
   assert.ok(released);
   assert.deepEqual(reply.files,[file]);
+  pool.query=async()=>({rows:[{bot_id:id,created_at:new Date(),reserved_cents:25,reserve_cents:25,status:"complete"}]});
+  await handleSelfie({...i,commandName:"selfie-cost"},pool,key,admins);
+  assert.match(reply.content,/usage_unavailable/);
+  assert.match(reply.content,/\$1.75 · 7 attempts/);
+  assert.equal(fake.mock.callCount(),1);
 });
 
 test("encrypted admin registry, revision isolation, restart and locked generation",async t=>{
@@ -36,6 +42,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   t.after(async()=>{await db.close(); await rm(folder,{recursive:true,force:true});});
   const migration=await readFile("migrations/selfies.sql","utf8");
   await db.exec(migration);
+  await db.exec(await readFile("migrations/selfie-accounting.sql","utf8"));
   const key=randomBytes(32),actor="333333333333333333",bot="111111111111111111",other="222222222222222222";
   const admin=(id=actor,secret=key)=>new ReferenceAdmin(db,secret,id,new Set([actor]),new Set([bot,other]));
   const tile=background=>sharp({create:{width:160,height:160,channels:3,background}})
@@ -110,9 +117,17 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await db.exec("UPDATE selfie_private.requests SET created_at=now()-interval '2 days'");
     network.mock.mockImplementation(async(_,options)=>{
       assert.equal(options.body.getAll("image[]").length,3);
-      return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}]})};
+      return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}],
+        usage:{input_tokens_details:{text_tokens:100,image_tokens:4000},output_tokens:824}})};
     });
     assert.equal((await generateSelfie(db,key,vincent,{...request,requestId:other})).name,"selfie.png");
+    const report=await spendingReport(db);
+    assert.match(report,/Vincent: \$0.057220/);
+    assert.match(report,/\$1.50 · 6 attempts/);
+    assert.match(report,/failed .*usage_unavailable/);
+    assert.equal(accounting({output_tokens:824}).micros,null);
+    assert.equal(accounting({input_tokens_details:{text_tokens:100,image_tokens:4000},
+      output_tokens_details:{image_tokens:824,text_tokens:0}}).micros,57220);
   } finally {
     if(old===undefined)delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY=old;
   }
