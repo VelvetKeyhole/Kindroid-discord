@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { ChannelType, Client, Message, MessageType, PermissionFlagsBits as P, TextChannel } from "discord.js";
 import { groups } from "./autonomy";
 import { payloadIssue, sendProactivePart, splitProactive } from "./proactivePayload";
@@ -29,11 +30,11 @@ const human = (m: Message) => !m.author.bot && !m.webhookId && !m.system &&
   [MessageType.Default, MessageType.Reply].includes(m.type);
 
 // Each bot belongs to exactly one channel. Lock that channel before drawing a winner.
-// Consume before inference, including skips and uncertain failures. A fresh human
-// event is the only way to rearm. Only a Discord send needs a cooldown.
+// The existing one-minute dispatch buffer covers in-flight work only. Successful
+// sends release it immediately. The last human message can qualify on later polls.
 const claim = `
   WITH due AS (
-    SELECT * FROM proactive_channel WHERE channel_id=$1 AND NOT consumed
+    SELECT * FROM proactive_channel WHERE channel_id=$1
       AND observed_at <= now()-interval '${idleMinutes} minutes' AND available_at <= now()
       AND EXISTS (SELECT FROM proactive_control WHERE singleton AND NOT paused)
     FOR UPDATE SKIP LOCKED
@@ -42,7 +43,7 @@ const claim = `
     WHERE coalesce((cooldowns->>bot)::timestamptz,'-infinity') <= now()
     ORDER BY (bot=last_bot), random() LIMIT 1
   )
-  UPDATE proactive_channel c SET consumed=true, last_bot=winner.bot
+  UPDATE proactive_channel c SET consumed=true, last_bot=winner.bot, available_at=now()+interval '1 minute'
   FROM winner WHERE c.channel_id=$1 RETURNING c.human_id::text AS anchor, winner.bot`;
 
 export class Proactive {
@@ -96,8 +97,7 @@ export class Proactive {
       (SELECT FROM proactive_control WHERE singleton AND NOT paused) RETURNING 1`,[id,message,observed]);
   }
 
-  // Recover only genuinely newer human activity. A consumed anchor or the ID of
-  // our last send is a durable high-water mark, even if Discord deleted that post.
+  // Recover only genuinely newer human activity.
   private async reconcile(account: Account, id: string) {
     const ch = this.channel(account,id);
     if (!ch) return;
@@ -186,21 +186,23 @@ export class Proactive {
     if (!latest || latest[0].id !== window[0].id || !await this.current(id,anchor,bot) || this.channel(account,id)!==ch ||
         Date.now()-started>45000) return "send_cancelled";
     stage("discord_send");
-    let lastSent=await sendProactivePart(ch,bot,parts[0],anchor);
+    // Several independent initiations can now share the same human anchor.
+    const nonce=randomBytes(9).toString("hex");
+    let lastSent=await sendProactivePart(ch,bot,parts[0],nonce);
     let count=1;
     for (;count<parts.length;count++) {
       stage("continuation_check");
       const head=(await ch.messages.fetch({limit:1,cache:false})).first();
       if (head?.id!==lastSent || !await this.current(id,anchor) || this.channel(account,id)!==ch) break;
       stage("discord_send_partial");
-      lastSent=await sendProactivePart(ch,bot,parts[count],anchor+":"+count);
+      lastSent=await sendProactivePart(ch,bot,parts[count],nonce+":"+count);
     }
     stage("post_send_storage");
-    // A human message racing the HTTP send must actually follow our post to rearm.
+    // A bot send never changes the human inactivity clock.
     await this.db.query(`UPDATE proactive_channel SET
-      consumed=human_id<=$3::bigint, human_id=greatest(human_id,$3::bigint), available_at=now()+interval '30 minutes',
+      consumed=false, available_at=now(),
       cooldowns=cooldowns || jsonb_build_object($2::text,now()+interval '4 hours')
-      WHERE channel_id=$1 AND last_bot=$2`,[id,bot,lastSent]);
+      WHERE channel_id=$1 AND last_bot=$2`,[id,bot]);
     return count===parts.length ? "sent" : "partial_send_cancelled";
   }
 
@@ -208,7 +210,10 @@ export class Proactive {
     const messages = [...(await ch.messages.fetch({limit:50,cache:false})).values()]
       .sort((a,b)=>b.createdTimestamp-a.createdTimestamp);
     const last = messages.find(human);
-    if (last?.id === anchor && Date.now()-last.createdTimestamp >= idleMinutes*60000) return messages;
+    // Older deployments advanced human_id to the bot's send ID. A newer human
+    // still cancels. After 50 bot posts the persisted human timestamp governs.
+    if (last ? BigInt(last.id)<=BigInt(anchor) && Date.now()-last.createdTimestamp>=idleMinutes*60000
+      : messages.length===50) return messages;
   }
 
   private async current(id: string, anchor: string, sendingBot?: string) {
@@ -217,9 +222,9 @@ export class Proactive {
     // Reserve atomically at dispatch, not selection. Retain a conservative buffer
     // for an uncertain Discord result until a confirmed send sets exact deadlines.
     const {rows} = sendingBot ? await this.db.query(`UPDATE proactive_channel
-      SET available_at=now()+interval '31 minutes',
+      SET available_at=now()+interval '1 minute',
           cooldowns=cooldowns || jsonb_build_object($3::text,now()+interval '241 minutes')
-      ${guard} AND last_bot=$3 AND available_at<=now()
+      ${guard} AND last_bot=$3 AND available_at>now()
         AND coalesce((cooldowns->>$3::text)::timestamptz,'-infinity')<=now()
       RETURNING 1`,[id,anchor,sendingBot])
       : await this.db.query(`SELECT 1 FROM proactive_channel ${guard}`,[id,anchor]);

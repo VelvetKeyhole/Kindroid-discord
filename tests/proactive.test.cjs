@@ -97,17 +97,17 @@ test("private offline scheduler, persisted controls, generation, races and coold
   assert.equal(sent[0].content,answer);
   assert.deepEqual(sent[0].allowedMentions,{parse:[],repliedUser:false});
   assert.equal(sent[0].enforceNonce,true);
-  const {rows:[limits]}=await db.query(`SELECT available_at-now() BETWEEN interval '29 minutes' AND interval '30 minutes' AS spacing,
+  const {rows:[limits]}=await db.query(`SELECT available_at<=now() AS available,
     (cooldowns->>$1)::timestamptz > now()+interval '239 minutes' AS kin
     FROM proactive_channel WHERE channel_id=$2`,[bot,villa]);
-  assert.deepEqual(limits,{spacing:true,kin:true});
+  assert.deepEqual(limits,{available:true,kin:true});
   await make().observe(msg);
-  await db.exec("UPDATE proactive_channel SET available_at=now()-interval '1 minute',cooldowns='{}'");
   await make().tick();
   assert.equal(calls.length,1);
   msg={...msg,id:"110",createdTimestamp:Date.now()-390000,createdAt:new Date(Date.now()-390000)};
   await manager.observe(msg);await manager.tick();
   assert.equal(calls.length,1);
+  await db.exec("UPDATE proactive_channel SET cooldowns='{}'");
   await age();
   older[0].createdTimestamp=msg.createdTimestamp-30000;
   msg.content="I'm grieving";msg.attachments=older[0].attachments;
@@ -117,7 +117,7 @@ test("private offline scheduler, persisted controls, generation, races and coold
   assert.equal(sent.length,2);
   older=[];
   await reset();
-  await db.exec("UPDATE proactive_channel SET available_at=now()+interval '30 minutes'");
+  await db.exec("UPDATE proactive_channel SET available_at=now()+interval '1 minute'");
   await manager.tick();
   await db.query("UPDATE proactive_channel SET available_at=now(),cooldowns=jsonb_build_object($1::text,now()+interval '4 hours')",[bot]);
   await make().tick();
@@ -143,11 +143,12 @@ test("private offline scheduler, persisted controls, generation, races and coold
   // New human activity can qualify after a cancelled generation, without resetting locks.
   during=async()=>{};
   await manager.observe(msg);
+  await db.exec("UPDATE proactive_channel SET available_at=now()");
   await age();
   channel.send=async()=>{throw Error("unknown delivery result")};
   await manager.tick();
   assert.equal(calls.length,10);
-  const {rows:[held]}=await db.query(`SELECT available_at>now()+interval '30 minutes' AS channel,
+  const {rows:[held]}=await db.query(`SELECT available_at>now() AS channel,
     (cooldowns->>$1)::timestamptz>now()+interval '4 hours' AS kin FROM proactive_channel WHERE channel_id=$2`,[bot,villa]);
   assert.deepEqual(held,{channel:true,kin:true});
   await reset();
@@ -161,4 +162,20 @@ test("private offline scheduler, persisted controls, generation, races and coold
   assert.equal(parts.map(p=>p.content).join(""),answer);
   assert.equal(new Set(parts.map(p=>p.nonce)).size,3);
   assert.ok(parts.every(p=>p.content.length<=2000 && p.enforceNonce && p.allowedMentions.parse.length===0));
+
+  // Same quiet window, including a legacy bot watermark. Three independent
+  // initiations can succeed without replies, then every Kin is cooling down.
+  await reset();
+  await db.exec("UPDATE proactive_channel SET consumed=true,human_id=human_id+1");
+  channel.messages.fetch=async()=>new Collection([[msg.id,msg]]);
+  const accounts=participants[villa].slice(0,3).map(id=>{
+    const ch={...channel,guild:{...channel.guild,members:{me:{id}}}};
+    return {config,client:{...client,user:{id},channels:{cache:new Map([[villa,ch]])}}};
+  });
+  const start=sent.length;
+  for(let i=0;i<4;i++){
+    await new Proactive(db,accounts,undefined,async()=>({type:"success",reply:"Hello!"}),{}).tick();
+  }
+  assert.equal(sent.length-start,3);
+  assert.equal(new Set(sent.slice(start).map(p=>p.nonce)).size,3);
 });
