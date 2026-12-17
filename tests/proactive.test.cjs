@@ -49,8 +49,8 @@ test("private offline scheduler, persisted controls, generation, races and coold
   const manager=make();
   let msg={id:"100",channelId:villa,channel,client,guildId:guild,type:MessageType.Default,
     author:{bot:false},content:"A sunny day",attachments:new Map(),stickers:new Map(),
-    createdTimestamp:Date.now()-1900000,createdAt:new Date(Date.now()-1900000)};
-  const age=()=>db.exec("UPDATE proactive_channel SET observed_at=now()-interval '31 minutes'");
+    createdTimestamp:Date.now()-960000,createdAt:new Date(Date.now()-960000)};
+  const age=()=>db.exec("UPDATE proactive_channel SET observed_at=now()-interval '16 minutes'");
   const reset=async()=>{
     msg={...msg,id:String(Number(msg.id)+10)};
     await manager.observe(msg);
@@ -79,16 +79,16 @@ test("private offline scheduler, persisted controls, generation, races and coold
   assert.equal(sent.length,1);
   assert.deepEqual(sent[0].allowedMentions,{parse:[],repliedUser:false});
   assert.equal(sent[0].enforceNonce,true);
-  const {rows:[limits]}=await db.query(`SELECT available_at>now()+interval '59 minutes' AS hour,
+  const {rows:[limits]}=await db.query(`SELECT available_at-now() BETWEEN interval '29 minutes' AND interval '30 minutes' AS spacing,
     (cooldowns->>$1)::timestamptz > now()+interval '239 minutes' AS kin
     FROM proactive_channel WHERE channel_id=$2`,[bot,villa]);
-  assert.deepEqual(limits,{hour:true,kin:true});
+  assert.deepEqual(limits,{spacing:true,kin:true});
   await make().observe(msg);
   await db.exec("UPDATE proactive_channel SET available_at=now()-interval '1 minute',cooldowns='{}'");
   await make().tick();
   assert.equal(calls.length,1);
   await reset();
-  await db.exec("UPDATE proactive_channel SET available_at=now()+interval '1 hour'");
+  await db.exec("UPDATE proactive_channel SET available_at=now()+interval '30 minutes'");
   await manager.tick();
   await db.query("UPDATE proactive_channel SET available_at=now(),cooldowns=jsonb_build_object($1::text,now()+interval '4 hours')",[bot]);
   await manager.tick();

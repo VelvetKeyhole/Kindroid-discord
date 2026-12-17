@@ -35,7 +35,7 @@ const unsafe = (text: string) => sensitiveContext(text) ||
 const claim = `
   WITH due AS (
     SELECT * FROM proactive_channel WHERE channel_id=$1 AND NOT consumed
-      AND observed_at <= now()-interval '30 minutes' AND available_at <= now()
+      AND observed_at <= now()-interval '15 minutes' AND available_at <= now()
       AND EXISTS (SELECT FROM proactive_control WHERE singleton AND NOT paused)
     FOR UPDATE SKIP LOCKED
   ), winner AS (
@@ -44,7 +44,7 @@ const claim = `
     ORDER BY (bot=last_bot), random() LIMIT 1
   )
   UPDATE proactive_channel c SET consumed=true, last_bot=winner.bot,
-    available_at=now()+interval '61 minutes',
+    available_at=now()+interval '31 minutes',
     cooldowns=c.cooldowns || jsonb_build_object(winner.bot,now()+interval '241 minutes')
   FROM winner WHERE c.channel_id=$1 RETURNING c.human_id::text AS anchor, winner.bot`;
 
@@ -138,7 +138,7 @@ export class Proactive {
     const recent = [...(await ch.messages.fetch({limit:15,cache:false})).values()]
       .sort((a,b)=>b.createdTimestamp-a.createdTimestamp);
     const latestHuman = recent.find(human);
-    if (!latestHuman || latestHuman.id !== anchor || Date.now()-latestHuman.createdTimestamp < 1800000 ||
+    if (!latestHuman || latestHuman.id !== anchor || Date.now()-latestHuman.createdTimestamp < 900000 ||
         Date.now()-recent[0].createdTimestamp < 120000 ||
         recent.some(m=>unsafe(m.content.replace(/<[@#][!&]?\d+>/g,"")) || m.webhookId ||
           m.attachments.size || m.stickers.size)) return false;
@@ -173,7 +173,7 @@ export class Proactive {
     const sent = await ch.send({content:text,allowedMentions:{parse:[],repliedUser:false},nonce:anchor,enforceNonce:true});
     // A human message racing the HTTP send must actually follow our post to rearm.
     await this.db.query(`UPDATE proactive_channel SET
-      consumed=human_id<=$3::bigint, human_id=greatest(human_id,$3::bigint), available_at=now()+interval '1 hour',
+      consumed=human_id<=$3::bigint, human_id=greatest(human_id,$3::bigint), available_at=now()+interval '30 minutes',
       cooldowns=cooldowns || jsonb_build_object($2::text,now()+interval '4 hours')
       WHERE channel_id=$1 AND last_bot=$2`,[id,bot,sent.id]);
     return true;

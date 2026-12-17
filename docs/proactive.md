@@ -18,8 +18,8 @@ If starting fresh after a long pause, discard pending opportunities first with
 Only qualifying human messages observed while enabled arm the timer. The scheduler
 checks recent Discord history before inference and again before sending. An opportunity
 is consumed before the single generation attempt, including abstentions and failures.
-It requires new human activity and another 30 minutes of silence to rearm. Successful
-sends start a one-hour channel limit and four-hour Kin limit. Uncertain attempts
+It requires new human activity and another 15 minutes of silence to rearm. Successful
+sends start a 30-minute channel cooldown (at most two per hour) and four-hour Kin limit. Uncertain attempts
 reserve one additional minute. A bot must belong to only one channel roster.
 
 The stored high-water mark (`human_id`) is a Discord message snowflake, advanced to
