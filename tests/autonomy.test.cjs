@@ -221,11 +221,35 @@ test("multiple mentions only activate opted-in clients", async () => {
   assert.deepEqual(m.sent,["😊"]);
 });
 
-test("skip bots, webhooks, DMs, missing permission, wrong scope, stale, ambiguous and unrelated messages", async () => {
+test("ambient messages share one sample, including human replies, while names take priority",async t=>{
+  t.mock.method(console,"info",()=>{});
+  const profiles=new Map([[bot,profile],[other,profile],[ids[0],{...profile,channels:[other]}]]);
+  const draws=[];
+  const reactions=new Reactions(profiles,allow,env,key=>{draws.push(key);return true});
+  reactions.reportClients([bot,other].map((id,i)=>({user:{id,username:i?"Second":"Pilot"}})));
+  async function run(content,overrides={}){
+    const sent=[];
+    await Promise.all([...profiles.keys()].map(id=>reactions.consider(message({
+      ...overrides,client:{user:{id}},mentions:{users:new Set()},content,react:async emoji=>sent.push([id,emoji])
+    }))));
+    return sent;
+  }
+  assert.equal((await run("lmfaooo 😆")).length,1);
+  const fetchReference=t.mock.fn(async()=>({author:{id:"human"}}));
+  assert.equal((await run("awww 🫶",{...reply,id:"new",fetchReference})).length,1);
+  assert.equal(fetchReference.mock.callCount(),1);
+  assert.deepEqual(await run("Pilot hahaha"),[[bot,"😂"]]);
+  assert.deepEqual(await run("haha",{...reply,id:"silent"}),[[bot,"😂"]]);
+  assert.deepEqual(await run("haha please stop"),[]);
+  assert.deepEqual(await run("plain statement"),[]);
+  assert.deepEqual(draws,["ambient","ambient",bot,bot]);
+});
+
+test("skip bots, webhooks, DMs, missing permission, wrong scope, stale and ambiguous messages", async () => {
   for (const change of [{author:{bot:true}}, {webhookId:"123"}, {guildId:null}, {guildId:other},
     {channelId:other}, {channel:{permissionsFor:()=>null}}, {createdTimestamp:0},
-    {content:"<@"+bot+"> hello"}, {content:"thanks"}, {content:"<@"+bot+"> haha sorry"},
-    {...reply,fetchReference:async()=>({author:{id:other}})}]) {
+    {content:"<@"+bot+"> hello"}, {content:"<@"+bot+"> haha sorry"},
+    {...reply,reference:{channelId:other,messageId:"123"}}]) {
     const m = message(change);
     await engine(allow).consider(m);
     assert.deepEqual(m.sent,[]);
@@ -318,7 +342,7 @@ test("Vincent dry-run traces real discord.js reply parsing and routing without l
   assert.equal(react.mock.callCount(),0);
 });
 
-test("persistent pause, simultaneous duplicates, restart, ten minute cooldown and rolling hourly cap", async t => {
+test("persistent pause, simultaneous duplicates, restart, two minute cooldown and rolling hourly cap", async t => {
   const pg = new PGlite();
   t.after(()=>pg.close());
   await pg.exec(readFileSync("migrations/autonomy.sql","utf8"));
@@ -332,18 +356,40 @@ test("persistent pause, simultaneous duplicates, restart, ten minute cooldown an
   await engine(pg).consider(next);
   assert.equal(next.sent.length,0);
   const age = n => pg.exec("UPDATE autonomy_reactions SET attempts=ARRAY(SELECT a - interval '"+n+" minutes' FROM unnest(attempts) a)");
-  for(let i=0;i<4;i++){
-    await age(11);
+  for(let i=0;i<20;i++){
+    await age(2);
     await engine(pg).consider({...next,id:String(i)});
   }
-  assert.equal(next.sent.length,3);
-  await age(17);
+  assert.equal(next.sent.length,19);
+  await age(21);
   await engine(pg).consider({...next,id:"new"});
-  assert.equal(next.sent.length,4);
+  assert.equal(next.sent.length,20);
   await pg.exec("UPDATE autonomy_control SET paused=true");
   await age(65);
   await engine(pg).consider({...next,id:"later"});
-  assert.equal(next.sent.length,4);
+  assert.equal(next.sent.length,20);
+});
+
+test("ambient does not trigger text and name reactions survive text errors and rate limits", async t=>{
+  t.mock.method(Client.prototype,"login",async function(){this.user={id:bot,username:"Pilot"};});
+  t.mock.method(Client.prototype,"destroy",async()=>{});
+  t.after(shutdownAllBots);
+  t.mock.method(console,"error",()=>{});
+  t.mock.method(require("../dist/messageFetch"),"ephemeralFetchConversation",async()=>[]);
+  const ai=t.mock.method(require("../dist/kindroidAPI"),"callKindroidAI",async()=>{throw Error("offline")});
+  const [client]=await initializeAllBots([{id:"bot17",sharedAiCode:"mock"}],undefined,engine(allow));
+  async function emit(id,content){
+    const m=message({id,content,mentions:{users:new Set()}});
+    client.emit("messageCreate",m);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(m.sent,["😂"]);
+  }
+  await emit("a","🤣");
+  assert.equal(ai.mock.callCount(),0);
+  await emit("b","Pilot lol");
+  ai.mock.mockImplementation(async()=>({type:"rate_limited"}));
+  await emit("c","Pilot lmao");
+  assert.equal(ai.mock.callCount(),2);
 });
 
 test("one offline Discord client preserves Kindroid text and never infers for silent replies", async t => {

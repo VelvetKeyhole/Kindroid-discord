@@ -254,6 +254,7 @@ async function createDiscordClientForBot(
       }
 
       reactions?.trace(message, "text_path");
+      let reactionContext = "";
       try {
         // Show typing indicator
         if (
@@ -292,6 +293,7 @@ async function createDiscordClientForBot(
           reactions?.trace(message, "text_rate_limited");
           return;
         }
+        reactionContext = aiResult.reply;
 
         // If it was a mention, reply to the message. Otherwise, send as normal message
         const replyChunks = splitDiscordMessage(aiResult.reply);
@@ -320,7 +322,6 @@ async function createDiscordClientForBot(
           { authorId: client.user.id, authorName: client.user.username, kind: "kin", text: aiResult.reply,
             guildId: scope.guildId, channelId: message.channel.id, timestamp: replyTimestamp, messageIds: replyIds.slice(0, 8) },
         ]);
-        reactions?.offer(message, aiResult.reply);
       } catch (error) {
         reactions?.trace(message, "text_failed");
         console.error(`[Bot ${botConfig.id}] Error:`, error);
@@ -334,6 +335,8 @@ async function createDiscordClientForBot(
         ) {
           await message.channel.send(errorMessage);
         }
+      } finally {
+        reactions?.offer(message, reactionContext);
       }
     });
   });

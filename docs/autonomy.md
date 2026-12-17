@@ -61,10 +61,12 @@ These are cache snapshots. Permissions are also checked at reaction time. No new
 Preview logs `would_react` with bot ID and emoji. Preview can read reply references, but
 never adds reactions or writes to PostgreSQL. Its limits reset on restart.
 
-Only direct human mentions and same-channel replies qualify. An English cue matcher prefers
-the normal successful reply's tone, then the incoming text. It can miss sarcasm or abstain.
-A stable 80% sample per bot and message further reduces reactions. A silent reply can react
-without triggering inference. Name alone never qualifies. The first two distinct eligible
+Human mentions, username matches and same-channel replies to a Kin get a stable 80%
+sample per target. Ordinary conversation, including replies to other humans, gets one
+shared 80% sample and one consistent candidate from matching channel profiles.
+If the candidate cannot react, there is no redraw. An English cue matcher prefers
+the existing reply's tone, then the incoming text. Text failures and rate limits still
+allow evaluation. Reactions never request inference. The first two distinct eligible
 Kins to reserve a message may react. Duplicate deliveries and failed sends cannot open
 another slot. Preview shares slots within one process. Live workers share PostgreSQL.
 Optional work drops busy or stale opportunities. No changes to text reply retries or deduplication.
@@ -90,9 +92,9 @@ UPDATE autonomy_control SET paused = true WHERE singleton;
 
 This blocks new reservations and is checked again before Discord submission. Already submitted
 requests cannot be recalled. Set AUTONOMY_ENABLED=false and restart to stop previews too.
-The last four attempts per Discord bot survive restarts, even failed sends. A ten-minute
-cooldown and four attempts per rolling hour apply across channels. The two-minute event age
-limit is shorter than the cooldown so duplicate events cannot outlive it. No message bodies
+The last twenty attempts per Discord bot survive restarts, even failed sends. A two-minute
+cooldown and twenty attempts per rolling hour apply across channels. Message claims
+outlast the two-minute event age limit to block duplicates. No message bodies
 are stored. Reaction errors log only stage and bot ID. Existing application logs are separate.
 
 ## Conversation limits remain inactive

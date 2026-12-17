@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS autonomy_control (
 );
 INSERT INTO autonomy_control(singleton) VALUES(true) ON CONFLICT DO NOTHING;
 
--- Four most recent reservations, newest first. No conversation data.
+-- Twenty most recent reservations, newest first. No conversation data.
 CREATE TABLE IF NOT EXISTS autonomy_reactions (
   bot_id text PRIMARY KEY,
   attempts timestamptz[] NOT NULL
@@ -33,15 +33,15 @@ BEGIN
   INSERT INTO autonomy_reactions(bot_id, attempts) VALUES (p_bot, '{}')
     ON CONFLICT DO NOTHING;
   SELECT attempts INTO STRICT recent FROM autonomy_reactions WHERE bot_id = p_bot FOR UPDATE;
-  IF recent[1] > now() - interval '10 minutes' THEN RETURN 'cooldown'; END IF;
-  IF recent[4] > now() - interval '1 hour' THEN RETURN 'hourly_limit'; END IF;
+  IF recent[1] > now() - interval '2 minutes' THEN RETURN 'cooldown'; END IF;
+  IF recent[20] > now() - interval '1 hour' THEN RETURN 'hourly_limit'; END IF;
 
   INSERT INTO autonomy_message_claims AS c(message_id, bots) VALUES (p_message, ARRAY[p_bot])
     ON CONFLICT (message_id) DO UPDATE SET bots = array_append(c.bots, p_bot)
     WHERE cardinality(c.bots) < 2 AND NOT (p_bot = ANY(c.bots));
   IF NOT FOUND THEN RETURN 'message_limit'; END IF;
 
-  UPDATE autonomy_reactions SET attempts = ARRAY[now()] || recent[1:3] WHERE bot_id = p_bot;
+  UPDATE autonomy_reactions SET attempts = ARRAY[now()] || recent[1:19] WHERE bot_id = p_bot;
   DELETE FROM autonomy_message_claims WHERE claimed_at < now() - interval '10 minutes';
   RETURN 'reserved';
 END;

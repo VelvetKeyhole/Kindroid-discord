@@ -14,13 +14,13 @@ export const proposedConversationLimits = {
 } as const;
 
 const tones = [
-  ["celebrate", /\b(congrats|congratulations|won|hooray|yay|proud of you)\b|🎉/i, ["🎉","🔥","👏","🥳"]],
-  ["amused", /\b(lol|lmao|ha(ha)+|hilarious|hehe)\b|😂|🤣/i, ["😂","🤣","😏","😄"]],
-  ["warm", /\b(thanks|thank you|appreciate you|love you|so sweet)\b|❤️|🥰/i, ["❤️","🥰","🫶","😊","🤍"]],
-  ["surprised", /\b(wow|no way|omg)\b|😮/i, ["👀","😮","😳","🤯"]],
-  ["agreement", /\b(i agree|exactly right|couldn['’]t agree more)\b/i, ["👍","💯","🤝"]],
-  ["encouragement", /\b(you got this|you['’]ve got this|good luck|rooting for you)\b/i, ["💪","🍀","🙌"]],
-  ["curious", /\b(tell me more|now i['’]m curious|what happens next)\b/i, ["🤔","🧐","👂"]],
+  ["celebrate", /\b(congrats+|congratulations|won|hooray|ya+y+|proud of you|we did it|nailed it|let['’]?s go+)\b|🎉|🥳|👏|🎊/i, ["🎉","🔥","👏","🥳"]],
+  ["amused", /\b(lo+l+|lmf?ao+|rofl|(?:ha){2,}h?|hilarious|(?:he){2,}|too funny|you crack me up)\b|😂|🤣|😆|🤭/i, ["😂","🤣","😏","😄"]],
+  ["warm", /\b(thanks+|thank (you+|u)|tysm|aww+|appreciate you|lo+ve (you+|this|that)|so (sweet|cute)|adorable)\b|❤|🥰|🫶|💕|🤍|😍|<3(?!\d)/i, ["❤️","🥰","🫶","😊","🤍"]],
+  ["surprised", /\b(wo+w+|whoa+|no+ way+|omg+|wait what|are you serious)\b|\bfor real\?|😮|😳|🤯|😲|\?!|!\?/i, ["👀","😮","😳","🤯"]],
+  ["agreement", /\b(i agree|agreed|exactly|couldn['’]?t agree more|same here|so true|facts|you['’]re right|y+e+s+s+)\b|👍|💯|🤝/i, ["👍","💯","🤝"]],
+  ["encouragement", /\b(you got this|you['’]ve got this|good luck|rooting for you|keep it up|go for it|you can do it|believe in you)\b|💪|🍀|🙌/i, ["💪","🍀","🙌"]],
+  ["curious", /\b(tell me more|now i['’]m curious|what happens next|spill the tea|how come|what happened)\b|\b(why|how|what|when|where|who)\b[^?\n]{0,100}\?|🤔|🧐|👀/i, ["🤔","🧐","👂"]],
 ] as const;
 
 type Profile = {
@@ -75,11 +75,11 @@ const sensitive = [
   /\b(not (okay|ok|fine)|need help|don['’]?t react|do not react|no reactions?|please stop)\b/i,
 ];
 
-function choose(profile: Profile, text: string, reply: string) {
+function recognize(text: string, reply: string) {
   const context = (text + " " + reply).normalize("NFKC").replace(/[\u200b-\u200d\ufeff*_~]/g, "").replace(/\s+/g, " ");
   if (sensitive.some(pattern => pattern.test(context))) return;
   const tone = tones.find(([, pattern]) => pattern.test(reply)) ?? tones.find(([, pattern]) => pattern.test(text));
-  return tone && profile.emoji[tone[0]];
+  return tone?.[0];
 }
 
 // Stable 80% sample: re-delivered events never get another lottery draw.
@@ -97,6 +97,8 @@ const villaGuild = "1543388507756691548";
 const villaChannel = "1575498734324818000";
 
 export class Reactions {
+  private names = new Map<string, string>();
+  private references = new Map<string, Promise<string>>();
   private preview = new Map<string, number[]>();
   private previewClaims = new Map<string, { bots: Set<string>; expires: number }>();
   private busy = new Set<string>();
@@ -135,6 +137,9 @@ export class Reactions {
 
   reportClients(clients: Client[]) {
     const byId = new Map(clients.map(c => [c.user?.id, c]));
+    for (const [id, client] of byId) {
+      if (id && this.profiles.has(id) && client.user?.username) this.names.set(id, client.user.username.toLowerCase());
+    }
     let matched = 0, available = 0, ready = 0, missing = 0, configured = 0;
     const approvedGuilds = new Set([...this.profiles.values()].map(profile => profile.guild));
     function isMember(client: Client, guildId: string) {
@@ -228,6 +233,17 @@ export class Reactions {
       this.env.AUTONOMY_REACTIONS_ENABLED !== "true";
   }
 
+  // Share only the referenced author ID across clients, never message content.
+  private referenceAuthor(m: Message) {
+    let pending = this.references.get(m.id);
+    if (!pending) {
+      pending = m.fetchReference().then(ref => ref.author.id);
+      this.references.set(m.id, pending);
+      setTimeout(() => this.references.delete(m.id), 120_000).unref();
+    }
+    return pending;
+  }
+
   async consider(m: Message, reply = "") {
     const bot = m.client.user?.id;
     const p = bot && this.profiles.get(bot);
@@ -238,12 +254,20 @@ export class Reactions {
     if (!p.channels.includes(m.channelId)) return this.trace(m, "wrong_channel");
     if (m.system || ![MessageType.Default, MessageType.Reply].includes(m.type)) return this.trace(m, "unsupported_type");
 
-    const direct = m.mentions.users.has(bot) && (m.content.includes("<@" + bot + ">") || m.content.includes("<@!" + bot + ">"));
-    if (!direct && (m.type !== MessageType.Reply || m.reference?.channelId !== m.channelId ||
-        !m.reference.messageId || (m.mentions.repliedUser && m.mentions.repliedUser.id !== bot))) return this.trace(m, "invalid_target");
-    const emoji = choose(p, m.content, reply);
+    const text = m.content.toLowerCase();
+    const scope = [...this.profiles].filter(([, profile]) =>
+      profile.guild === m.guildId && profile.channels.includes(m.channelId));
+    const targets = scope.filter(([id]) => {
+      const name = this.names.get(id);
+      return (name && text.includes(name)) || (m.mentions.users.has(id) &&
+        (text.includes("<@" + id + ">") || text.includes("<@!" + id + ">")));
+    });
+    const direct = targets.some(([id]) => id === bot);
+    if (!direct && m.type === MessageType.Reply && (m.reference?.channelId !== m.channelId ||
+        !m.reference.messageId)) return this.trace(m, "invalid_target");
+    const tone = recognize(m.content, reply);
+    const emoji = tone && p.emoji[tone];
     if (!emoji) return this.trace(m, m.content || reply ? "abstained" : "empty_content");
-    if (!this.selected(bot, m.id)) return this.trace(m, "sample_rejected");
     const fresh = () => Date.now() - m.createdTimestamp < 120_000 && m.createdTimestamp <= Date.now() + 5000;
     if (!fresh() || !m.inGuild()) return this.trace(m, "stale_or_unavailable");
     if (m.channel.type !== ChannelType.GuildText || m.channel.id !== m.channelId ||
@@ -254,17 +278,30 @@ export class Reactions {
       return;
     }
 
-    this.busy.add(bot);
     let stage = "reference";
+    let acquired = false;
     try {
-      if (!direct && !m.mentions.repliedUser && (await m.fetchReference()).author.id !== bot) return this.trace(m, "reference_mismatch");
+      const author = !direct && m.type === MessageType.Reply
+        ? m.mentions.repliedUser?.id ?? await this.referenceAuthor(m) : undefined;
+      const ambient = !direct && author !== bot;
+      if (ambient) {
+        if (targets.length || scope.some(([id]) => id === author)) return;
+        // Stable across clients and retries. A blocked winner abstains without rerolling.
+        const pool = scope.filter(([, profile]) => profile.emoji[tone]).map(([id]) => id).sort();
+        const index = createHash("sha256").update("candidate:" + m.id).digest().readUInt32BE() % pool.length;
+        if (pool[index] !== bot) return;
+      }
+      if (!this.selected(ambient ? "ambient" : bot, m.id)) return this.trace(m, "sample_rejected");
+      if (this.busy.has(bot)) return this.trace(m, "busy");
+      this.busy.add(bot);
+      acquired = true;
       if (this.paused()) return this.trace(m, "paused");
       if (!fresh()) return this.trace(m, "stale_or_unavailable");
       if (this.env.AUTONOMY_DRY_RUN !== "false") {
         const now = Date.now();
         const recent = (this.preview.get(bot) ?? []).filter(t => now - t < 3600000);
-        if (recent.length >= 4) return this.trace(m, "hourly_limit");
-        if (recent.length && now - recent[0] < 600000) return this.trace(m, "cooldown");
+        if (recent.length >= 20) return this.trace(m, "hourly_limit");
+        if (recent.length && now - recent[0] < 120000) return this.trace(m, "cooldown");
         if (!this.previewAllowed(bot, m.id, now)) return this.trace(m, "message_limit");
         this.preview.set(bot, [now, ...recent]);
         console.info("[autonomy]", bot, "would_react", emoji);
@@ -285,7 +322,7 @@ export class Reactions {
     } catch {
       console.warn("[autonomy]", bot, stage, "failed");
     } finally {
-      this.busy.delete(bot);
+      if (acquired) this.busy.delete(bot);
     }
   }
 }
