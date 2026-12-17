@@ -35,8 +35,10 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
     } finally { db.release(); }
     await i.editReply({files:[file],allowedMentions:{parse:[]}});
   } catch (error) {
-    await i.editReply({content:error instanceof Error && error.message==="Phase 4A generation disabled"
-      ? "Vincent's selfie pilot is paused. No image was requested."
+    await i.editReply({content:error instanceof Error && error.message==="Image access denied"
+      ? "OpenAI denied image access. Check project permissions and model access. No automatic retry."
+      : error instanceof Error && error.message==="Generation not authorized"
+      ? "No image requested. Check the pilot pause, approval, cooldown or budget."
       : "Selfie unavailable. No automatic retry."});
   }
 }

@@ -59,6 +59,10 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   assert.deepEqual(await admin().view(bot,"face",1),face);
   await admin().change({...input,slot:"body",image:await tile("green"),expectedRevision:1});
   await admin().change({...input,slot:"angle",image:await tile("blue"),expectedRevision:2});
+  const vincent="1549286701933789214";
+  const pilot=new ReferenceAdmin(db,key,actor,new Set([actor]),new Set([vincent]));
+  for(const [n,slot] of ["face","body","angle"].entries())
+    await pilot.change({...input,bot:vincent,slot,expectedRevision:n,image:await tile(["purple","orange","pink"][n])});
   await admin().change({bot,operation:"describe",appearance:"test",features:"sample",expectedRevision:3});
   await db.close();
   db=new PGlite(folder);
@@ -72,7 +76,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   const network=t.mock.method(global,"fetch",async()=>{throw Error("network forbidden");});
   await assert.rejects(reserve(db,req));
   // Only this disposable database is opened for accounting checks.
-  await db.exec("UPDATE selfie_private.control SET paused=false,daily_count=5,daily_cents=20,reserve_cents=20");
+  await db.exec("UPDATE selfie_private.control SET paused=false,daily_count=5,daily_cents=25,reserve_cents=25");
   await assert.rejects(reserve(db,req)); // no approved revision
   await db.exec("UPDATE selfie_private.identities SET generation_revision=revision");
   await assert.rejects(generateSelfie(db,key,bot,req),/disabled/);
@@ -83,6 +87,10 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await assert.rejects(reserve(db,{...req,requestId:other})); // budget
   await db.exec("UPDATE selfie_private.control SET daily_cents=100");
   await assert.rejects(reserve(db,req)); // duplicate
+  await db.exec("UPDATE selfie_private.requests SET created_at=now()-interval '2 days',reserved_cents=176");
+  await assert.rejects(reserve(db,{...req,requestId:other})); // lifetime budget survives daily reset
+  await db.exec("UPDATE selfie_private.requests SET reserved_cents=175");
+  await reserve(db,{...req,requestId:other}); // exactly $2
   await admin().change(retire);
   await assert.rejects(admin().view(bot,"angle",3));
   await assert.rejects(reserve(db,{...req,requestId:other,revision:5}));
@@ -91,4 +99,21 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   assert.notDeepEqual(await admin().view(bot,"face",6),face);
   assert.equal((await admin().list(bot)).references.length,4);
   assert.equal((await admin().list(other)).revision,0);
+  const old=process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY="mock";
+  try {
+    await db.exec("DELETE FROM selfie_private.requests");
+    const request={...req,bot:vincent,revision:3};
+    network.mock.mockImplementation(async()=>({status:403,ok:false}));
+    await assert.rejects(generateSelfie(db,key,vincent,request),/access denied/);
+    assert.equal((await db.query("SELECT reserved_cents FROM selfie_private.requests")).rows[0].reserved_cents,25);
+    await db.exec("UPDATE selfie_private.requests SET created_at=now()-interval '2 days'");
+    network.mock.mockImplementation(async(_,options)=>{
+      assert.equal(options.body.getAll("image[]").length,3);
+      return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}]})};
+    });
+    assert.equal((await generateSelfie(db,key,vincent,{...request,requestId:other})).name,"selfie.png");
+  } finally {
+    if(old===undefined)delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY=old;
+  }
 });
