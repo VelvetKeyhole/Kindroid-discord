@@ -5,7 +5,7 @@ import {createDatabase} from "../database";
 import {check} from "./registry";
 import {selfieRoster} from "./roster";
 import type {Pool} from "pg";
-import {generateSelfie, perspectives, ReservationDenied, SelfieRequest} from "./generation";
+import {generateSelfie, ImageFailure, perspectives, ReservationDenied, SelfieRequest} from "./generation";
 import {spendingReport} from "./accounting";
 
 const server="1543388507756691548";
@@ -24,7 +24,8 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
   if (!["selfie","selfie-cost"].includes(i.commandName) || !kin || i.applicationId!==bot) return;
   if (i.guildId!==server || i.channelId!==kin.channel || !i.appPermissions?.has("ViewChannel") ||
       !admins.has(i.user.id) || !i.memberPermissions?.has("Administrator") || i.user.bot) {
-    await i.reply({content:"This pilot is restricted.",flags:MessageFlags.Ephemeral});
+    console.warn("[selfie]",bot,"authorization_denied");
+    await i.reply({content:"Use this Kin's approved channel with an allowlisted administrator account and bot channel access.",flags:MessageFlags.Ephemeral});
     return;
   }
   await i.deferReply({flags:MessageFlags.Ephemeral});
@@ -33,6 +34,7 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
     await i.editReply({content,allowedMentions:{parse:[]}});
     return;
   }
+  let delivering=false;
   try {
     const db=await pool.connect();
     let file;
@@ -44,13 +46,15 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
         details:i.options.getString("details")??undefined,
       });
     } finally { db.release(); }
+    delivering=true;
     await i.editReply({files:[file],allowedMentions:{parse:[]}});
   } catch (error) {
-    await i.editReply({content:error instanceof Error && error.message==="Image access denied"
-      ? "OpenAI denied image access. Check project permissions and model access. No automatic retry."
-      : error instanceof ReservationDenied
-      ? "No image requested. "+error.message
-      : "Selfie unavailable. No automatic retry."});
+    const content=error instanceof ReservationDenied ? "No image requested. "+error.message
+      : error instanceof ImageFailure ? error.message+" No automatic retry."
+      : delivering ? "Image generated but Discord delivery was not confirmed. Check /selfie-cost before retrying."
+      : "Could not validate the request or access the registry. Check /selfie-cost before retrying.";
+    console.warn("[selfie]",bot,content);
+    await i.editReply({content,allowedMentions:{parse:[]}});
   }
 }
 

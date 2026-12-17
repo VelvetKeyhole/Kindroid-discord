@@ -152,8 +152,13 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await assert.rejects(generateSelfie(db,key,adrian,request));
     assert.equal(network.mock.callCount(),0);
     assert.equal((await db.query("SELECT * FROM selfie_private.requests")).rows.length,0);
-    network.mock.mockImplementation(async()=>({status:403,ok:false}));
-    await assert.rejects(generateSelfie(db,key,vincent,request),/access denied/);
+    await db.query("UPDATE selfie_private.identities SET generation_revision=NULL WHERE bot_id=$1",[vincent]);
+    await assert.rejects(generateSelfie(db,key,vincent,request),/Revision 3 is not approved for transfer to OpenAI/);
+    assert.equal(network.mock.callCount(),0);
+    assert.equal((await db.query("SELECT * FROM selfie_private.requests")).rows.length,0);
+    await db.query("UPDATE selfie_private.identities SET generation_revision=revision WHERE bot_id=$1",[vincent]);
+    network.mock.mockImplementation(async()=>({status:403,ok:false,json:async()=>({error:{message:"private"}})}));
+    await assert.rejects(generateSelfie(db,key,vincent,request),/^Error: HTTP 403\. OpenAI image access denied\. Check project and model access\.$/);
     assert.equal((await db.query("SELECT reserved_cents FROM selfie_private.requests")).rows[0].reserved_cents,25);
     // A failed attempt stays reserved but does not block a fresh request.
     const reopened=new ReferenceAdmin(db,key,actor,new Set([actor]),new Set([vincent]));

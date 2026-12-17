@@ -28,7 +28,8 @@ export function photoPrompt(req:SelfieRequest,profile:{appearance:string;feature
   ].filter(Boolean).join("\n");
 }
 
-class AccessDenied extends Error {}
+// Only locally composed diagnostics can reach Discord or logs.
+export class ImageFailure extends Error {}
 
 async function edit(prompt:string,images:Buffer[],record:(usage?:Usage)=>void) {
   const key=process.env.OPENAI_API_KEY;
@@ -44,8 +45,16 @@ async function edit(prompt:string,images:Buffer[],record:(usage?:Usage)=>void) {
   const response=await fetch("https://api.openai.com/v1/images/edits",{
     method:"POST",body,headers:{Authorization:"Bearer "+key},redirect:"error",signal:AbortSignal.timeout(120000),
   });
-  if(response.status===401 || response.status===403) throw new AccessDenied("Image access denied");
-  check(response.ok);
+  if(!response.ok) {
+    const data=await response.json().catch(()=>null) as {error?:{code?:unknown}}|null;
+    const code=data?.error?.code;
+    const reason=code==="moderation_blocked" || code==="content_policy_violation"
+      ? "OpenAI declined the request under its image policy ("+code+")."
+      : response.status===401 || response.status===403 ? "OpenAI image access denied. Check project and model access."
+      : response.status===429 ? "OpenAI rate or quota limit reached."
+      : response.status>=500 ? "OpenAI service error." : "OpenAI rejected the image request.";
+    throw new ImageFailure(`HTTP ${response.status}. ${reason}`);
+  }
   const result=await response.json() as {usage?:Usage;data?:{b64_json?:string}[]};
   record(result.usage);
   const encoded=result.data?.[0]?.b64_json;
@@ -75,7 +84,8 @@ export async function reserve(db:Database,req:SelfieRequest) {
     const labels={face:"Face",body:"Body",angle:"Secondary Angle"};
     const missing=slots.filter(slot=>!state.active.includes(slot)).map(slot=>labels[slot]);
     if(missing.length) throw new ReservationDenied(`Upload these references for ${selfieRoster.get(req.bot)?.name??"this Kin"}: ${missing.join(", ")}.`);
-    if(!state.approved) throw new ReservationDenied("The reference revision is not approved for generation.");
+    if(!state.approved) throw new ReservationDenied(
+      `${selfieRoster.get(req.bot)?.name??"This Kin"} has all three references stored. Revision ${req.revision} is not approved for transfer to OpenAI. Owner consent is required for this revision. No budget reserved.`);
     if(state.duplicate) throw new ReservationDenied("This Discord request was already processed.");
     if(state.pending) throw new ReservationDenied("A previous request for this Kin is still pending. Check /selfie-cost.");
     if(!(Number(state.reserved)+control.reserve_cents<=pilotCents))
@@ -105,21 +115,25 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
   const images:Buffer[]=[];
   let usage=accounting();
   let status="failed";
+  let stage="Reference decryption failed.";
   try {
     for (const slot of slots) {
       const bytes=await readReference(db,key,req.bot,slot);
       check(bytes);
       images.push(bytes);
     }
+    stage="Could not confirm the current reference approval and pilot status.";
     const profile=await approved(db,req);
     const prompt=photoPrompt(req,profile);
+    stage="OpenAI transport failed or returned an unreadable image.";
     const attachment=await edit(prompt,images,value=>{usage=accounting(value);});
     status="complete";
+    stage="Image generated but the final approval or pause check failed.";
     await approved(db,req);
     return {attachment,name:"selfie.png"};
   } catch (error) {
-    if(error instanceof AccessDenied) throw error;
-    throw Error("Selfie unavailable");
+    if(error instanceof ImageFailure) throw error;
+    throw new ImageFailure(stage);
   } finally {
     images.forEach(bytes=>bytes.fill(0));
     // Never release the committed reservation if accounting fails.
