@@ -45,11 +45,17 @@ test("private Vincent command binds revision 3 and returns only the generated at
   assert.equal(fake.mock.calls[1].arguments[3].bot,adrian);
 });
 
-test("only perspective and verbatim free text are optional; no preset scene or expression",()=>{
+test("three optional fields and exactly the other seventeen named Kins",()=>{
   const {photoPrompt}=require("../dist/selfies/generation");
   const {selfieCommand}=require("../dist/selfies/discord");
-  const options=selfieCommand.toJSON().options;
-  assert.deepEqual(options.map(o=>o.name),["perspective","details"]);
+  const {selfieRoster}=require("../dist/selfies/roster");
+  for(const bot of selfieRoster.keys()){
+    const opts=selfieCommand(bot).toJSON().options;
+    assert.deepEqual(opts.map(o=>o.name),["perspective","details","with"]);
+    assert.deepEqual(new Map(opts[2].choices.map(c=>[c.value,c.name])),
+      new Map([...selfieRoster].filter(([id])=>id!==bot).map(([id,k])=>[id,k.name])));
+  }
+  const options=selfieCommand("1549286701933789214").toJSON().options;
   assert.ok(options.every(o=>o.type===3 && !o.required));
   assert.equal(options[1].choices,undefined);
   const choices=options[0].choices;
@@ -75,6 +81,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   const migration=await readFile("migrations/selfies.sql","utf8");
   await db.exec(migration);
   await db.exec(await readFile("migrations/selfie-accounting.sql","utf8"));
+  await db.exec(await readFile("migrations/selfie-companion.sql","utf8"));
   const key=randomBytes(32),actor="333333333333333333",bot="111111111111111111",other="222222222222222222";
   const admin=(id=actor,secret=key)=>new ReferenceAdmin(db,secret,id,new Set([actor]),new Set([bot,other]));
   const tile=background=>sharp({create:{width:160,height:160,channels:3,background}})
@@ -150,6 +157,13 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await second.change({...input,bot:adrian,image:await tile("cyan")});
     await assert.rejects(generateSelfie(db,key,adrian,{...empty,revision:1}),/Adrian: Body, Secondary Angle/);
     await assert.rejects(generateSelfie(db,key,adrian,request));
+    const pair={...request,requestId:"555555555555555555",companion:{bot:adrian,revision:3}};
+    await assert.rejects(generateSelfie(db,key,vincent,pair),/Adrian: Body, Secondary Angle/);
+    for(const [index,slot] of ["body","angle"].entries())
+      await second.change({...input,bot:adrian,slot,expectedRevision:index+1,image:await tile(["lime","brown"][index])});
+    await assert.rejects(generateSelfie(db,key,vincent,pair),/Adrian.*not approved/);
+    await assert.rejects(generateSelfie(db,key,vincent,{...pair,companion:{bot:vincent,revision:3}}));
+    await db.query("UPDATE selfie_private.identities SET generation_revision=revision WHERE bot_id=$1",[adrian]);
     assert.equal(network.mock.callCount(),0);
     assert.equal((await db.query("SELECT * FROM selfie_private.requests")).rows.length,0);
     await db.query("UPDATE selfie_private.identities SET generation_revision=NULL WHERE bot_id=$1",[vincent]);
@@ -176,6 +190,20 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     assert.match(report,/Vincent: \$0.057220/);
     assert.match(report,/\$1.50 · 6 attempts/);
     assert.match(report,/failed .*usage_unavailable/);
+    network.mock.mockImplementation(async(_,options)=>{
+      const images=options.body.getAll("image[]");
+      assert.equal(images.length,6);
+      assert.equal(options.body.get("n"),"1");
+      assert.match(options.body.get("prompt"),/1–3 only: Vincent.*4–6 only: Adrian/s);
+      for(const [i,slot] of ["face","body","angle"].entries()){
+        assert.deepEqual(Buffer.from(await images[i].arrayBuffer()),await reopened.view(vincent,slot,i+1));
+        assert.deepEqual(Buffer.from(await images[3+i].arrayBuffer()),await second.view(adrian,slot,i+1));
+      }
+      await assert.rejects(reserve(db,{...empty,revision:3}),/pending/);
+      return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}]})};
+    });
+    await generateSelfie(db,key,vincent,pair);
+    assert.match(await spendingReport(db),/\$1.25 · 5 attempts/);
     assert.equal(accounting({output_tokens:824}).micros,null);
     assert.equal(accounting({input_tokens_details:{text_tokens:100,image_tokens:4000},
       output_tokens_details:{image_tokens:824,text_tokens:0}}).micros,57220);

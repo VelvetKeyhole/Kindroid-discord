@@ -9,22 +9,32 @@ export const perspectives={
   candid:"An unposed third-person photograph captured by someone nearby in a spontaneous moment.",
   third_person:"A deliberately composed external-camera photograph framing the subject and surrounding scene.",
 };
-export interface SelfieRequest {
-  kind:"explicit";
+interface Subject {
   bot:string;
-  requestId:string;
   revision:number;
+}
+export interface SelfieRequest extends Subject {
+  kind:"explicit";
+  requestId:string;
+  companion?:Subject;
   perspective?:keyof typeof perspectives;
   details?:string;
 }
 
-export function photoPrompt(req:SelfieRequest,profile:{appearance:string;features:string}) {
+type Profile={appearance:string;features:string};
+export function photoPrompt(req:SelfieRequest,profile:Profile,second?:Profile) {
+  const identity=req.companion && second ? [
+    "One photograph of exactly two distinct people together. Keep them separate, without swapping, blending or duplicating identities.",
+    "For each person the three images are face, body proportions and secondary angle, in that order.",
+    `Images 1–3 only: ${selfieRoster.get(req.bot)!.name} (primary subject). ${profile.appearance} ${profile.features}`,
+    `Images 4–6 only: ${selfieRoster.get(req.companion.bot)!.name}. ${second.appearance} ${second.features}`,
+  ] : ["Prioritize image one for facial identity. Use image two for body proportions and image three for facial angles."];
   return [
     perspectives[req.perspective??"selfie"],
-    "Prioritize image one for facial identity. Use image two for body proportions and image three for facial angles.",
+    ...identity,
     "Preserve hairstyle, tattoos, skin tone and distinguishing features.",
-    profile.appearance,profile.features,
-    req.details || "Create a natural photograph that suits the person in the references.",
+    ...(!second?[profile.appearance,profile.features]:[]),
+    req.details || (second?"Capture a natural moment together.":"Create a natural photograph that suits the person in the references."),
   ].filter(Boolean).join("\n");
 }
 
@@ -33,7 +43,7 @@ export class ImageFailure extends Error {}
 
 async function edit(prompt:string,images:Buffer[],record:(usage?:Usage)=>void) {
   const key=process.env.OPENAI_API_KEY;
-  check(key && images.length===3);
+  check(key && (images.length===3 || images.length===6));
   const body=new FormData();
   body.set("model",settings.model);
   body.set("prompt",prompt);
@@ -67,38 +77,46 @@ async function edit(prompt:string,images:Buffer[],record:(usage?:Usage)=>void) {
 export class ReservationDenied extends Error {}
 
 // Serialize eligibility + reservation. No elapsed-time or previous-failure gates.
-export async function reserve(db:Database,req:SelfieRequest) {
+export async function reserve(db:Database,req:SelfieRequest,load?:()=>Promise<void>) {
   return transaction(db,async()=>{
     const {rows:[control]}=await db.query("SELECT paused,reserve_cents FROM selfie_private.control WHERE singleton FOR UPDATE");
     if(!control) throw new ReservationDenied("Pilot controls are missing.");
     if(control.paused) throw new ReservationDenied("The selfie pilot is paused.");
     if(control.reserve_cents!==25) throw new ReservationDenied("The $0.25 reservation is misconfigured.");
-    const {rows:[state]}=await db.query(`
+    for(const subject of req.companion?[req,req.companion]:[req]){
+      const {bot,revision}=subject;
+      const name=selfieRoster.get(bot)?.name??"this Kin";
+      const {rows:[state]}=await db.query(`
       SELECT EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND revision=$2
         AND generation_revision=revision) AS approved,
         ARRAY(SELECT slot FROM selfie_private.refs WHERE bot_id=$1 AND retired_at IS NULL) AS active,
-        EXISTS(SELECT FROM selfie_private.requests WHERE request_id=$3) AS duplicate,
-        EXISTS(SELECT FROM selfie_private.requests WHERE bot_id=$1 AND status='pending') AS pending,
+        EXISTS(SELECT FROM selfie_private.requests WHERE (bot_id=$1 OR companion_id=$1) AND status='pending') AS pending`,
+      [bot,revision]);
+      const labels={face:"Face",body:"Body",angle:"Secondary Angle"};
+      const missing=slots.filter(slot=>!state.active.includes(slot)).map(slot=>labels[slot]);
+      if(missing.length) throw new ReservationDenied(`Upload these references for ${name}: ${missing.join(", ")}.`);
+      if(!state.approved) throw new ReservationDenied(
+        `${name} has all three references stored. Revision ${revision} is not approved for transfer to OpenAI. Authorize it in the reference manager. No budget reserved.`);
+      if(state.pending) throw new ReservationDenied(`A request for ${name} is still pending. Check /selfie-cost.`);
+    }
+    const {rows:[state]}=await db.query(`
+      SELECT EXISTS(SELECT FROM selfie_private.requests WHERE request_id=$1) AS duplicate,
         (SELECT coalesce(sum(reserved_cents),0) FROM selfie_private.requests) AS reserved`,
-      [req.bot,req.revision,req.requestId]);
-    const labels={face:"Face",body:"Body",angle:"Secondary Angle"};
-    const missing=slots.filter(slot=>!state.active.includes(slot)).map(slot=>labels[slot]);
-    if(missing.length) throw new ReservationDenied(`Upload these references for ${selfieRoster.get(req.bot)?.name??"this Kin"}: ${missing.join(", ")}.`);
-    if(!state.approved) throw new ReservationDenied(
-      `${selfieRoster.get(req.bot)?.name??"This Kin"} has all three references stored. Revision ${req.revision} is not approved for transfer to OpenAI. Owner consent is required for this revision. No budget reserved.`);
+      [req.requestId]);
     if(state.duplicate) throw new ReservationDenied("This Discord request was already processed.");
-    if(state.pending) throw new ReservationDenied("A previous request for this Kin is still pending. Check /selfie-cost.");
     if(!(Number(state.reserved)+control.reserve_cents<=pilotCents))
       throw new ReservationDenied("The $2 lifetime budget cannot cover another $0.25 reservation. Check /selfie-cost.");
+    await load?.();
     const result=await db.query(`
-      INSERT INTO selfie_private.requests(request_id,bot_id,revision,reserved_cents,model,quality,dimensions)
-      VALUES ($1,$2,$3,$4,$5,$6,$7)
-      ON CONFLICT DO NOTHING RETURNING request_id`,[req.requestId,req.bot,req.revision,control.reserve_cents,settings.model,settings.quality,settings.size]);
+      INSERT INTO selfie_private.requests(request_id,bot_id,revision,reserved_cents,model,quality,dimensions,companion_id,companion_revision)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+      ON CONFLICT DO NOTHING RETURNING request_id`,[req.requestId,req.bot,req.revision,control.reserve_cents,settings.model,settings.quality,settings.size,
+        req.companion?.bot??null,req.companion?.revision??null]);
     if(!result.rows.length) throw new ReservationDenied("This Discord request was already processed.");
   });
 }
 
-async function approved(db:Database,req:SelfieRequest) {
+async function approved(db:Database,req:Subject) {
   const {rows}=await db.query<{appearance:string;features:string}>(`SELECT appearance,features FROM selfie_private.identities, selfie_private.control
     WHERE singleton AND NOT paused AND bot_id=$1 AND revision=$2 AND generation_revision=revision`,
   [req.bot,req.revision]);
@@ -111,25 +129,33 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
   check(selfieRoster.has(req.bot) && process.env.OPENAI_API_KEY,"Generation disabled");
   check(req.kind==="explicit" && req.bot===authenticatedBot && /^[1-9]\d{16,19}$/.test(req.requestId));
   check(Object.prototype.hasOwnProperty.call(perspectives,req.perspective??"selfie"));
-  await reserve(db,req);
+  if(req.companion) check(selfieRoster.has(req.companion.bot) && req.companion.bot!==req.bot);
+  const subjects=req.companion?[req,req.companion]:[req];
   const images:Buffer[]=[];
+  try {
+    await reserve(db,req,async()=>{
+      for(const subject of subjects) for(const slot of slots){
+        const bytes=await readReference(db,key,subject.bot,slot).catch(()=>undefined);
+        if(!bytes) throw new ReservationDenied(`Cannot read ${selfieRoster.get(subject.bot)!.name}'s ${slot} reference.`);
+        images.push(bytes);
+      }
+    });
+  } catch(error) {
+    images.forEach(bytes=>bytes.fill(0));
+    throw error;
+  }
   let usage=accounting();
   let status="failed";
-  let stage="Reference decryption failed.";
+  let stage="Could not confirm the current reference approval and pilot status.";
   try {
-    for (const slot of slots) {
-      const bytes=await readReference(db,key,req.bot,slot);
-      check(bytes);
-      images.push(bytes);
-    }
-    stage="Could not confirm the current reference approval and pilot status.";
     const profile=await approved(db,req);
-    const prompt=photoPrompt(req,profile);
+    const second=req.companion?await approved(db,req.companion):undefined;
+    const prompt=photoPrompt(req,profile,second);
     stage="OpenAI transport failed or returned an unreadable image.";
     const attachment=await edit(prompt,images,value=>{usage=accounting(value);});
     status="complete";
     stage="Image generated but the final approval or pause check failed.";
-    await approved(db,req);
+    for(const subject of subjects) await approved(db,subject);
     return {attachment,name:"selfie.png"};
   } catch (error) {
     if(error instanceof ImageFailure) throw error;

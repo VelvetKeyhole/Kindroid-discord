@@ -11,11 +11,14 @@ import {spendingReport} from "./accounting";
 const server="1543388507756691548";
 const costCommand=new SlashCommandBuilder().setName("selfie-cost")
   .setDescription("View private pilot estimates and remaining reservations").setDefaultMemberPermissions(0);
-export const selfieCommand = new SlashCommandBuilder().setName("selfie")
+export const selfieCommand = (bot:string) => new SlashCommandBuilder().setName("selfie")
   .setDescription("Request a private photo of this Kin").setDefaultMemberPermissions(0)
   .addStringOption(o=>o.setName("perspective").setDescription("Camera perspective (default: selfie)").addChoices(
     ...Object.keys(perspectives).map(value=>({name:value,value}))))
-  .addStringOption(o=>o.setName("details").setDescription("Describe the image in your own words (sent to OpenAI)"));
+  .addStringOption(o=>o.setName("details").setDescription("Describe the image in your own words (sent to OpenAI)"))
+  .addStringOption(o=>o.setName("with").setDescription("Include one other Kin").addChoices(
+    ...[...selfieRoster].filter(([id])=>id!==bot).map(([value,{name}])=>({name,value}))
+      .sort((a,b)=>a.name.localeCompare(b.name))));
 
 export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key:Buffer,
   admins:ReadonlySet<string>) {
@@ -39,9 +42,14 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
     const db=await pool.connect();
     let file;
     try {
-      const {rows}=await db.query("SELECT revision FROM selfie_private.identities WHERE bot_id=$1",[bot]);
+      const other=i.options.getString("with");
+      if(other!==null && (other===bot || !selfieRoster.has(other)))
+        throw new ReservationDenied("Choose a different eligible Kin.");
+      const revision=async(id:string)=>(await db.query(
+        "SELECT revision FROM selfie_private.identities WHERE bot_id=$1",[id])).rows[0]?.revision??0;
       file=await generateSelfie({query:db.query.bind(db)},key,bot,{
-        kind:"explicit",bot,revision:rows[0]?.revision??0,requestId:i.id,
+        kind:"explicit",bot,revision:await revision(bot),requestId:i.id,
+        ...(other ? {companion:{bot:other,revision:await revision(other)}} : {}),
         perspective:(i.options.getString("perspective")??"selfie") as SelfieRequest["perspective"],
         details:i.options.getString("details")??undefined,
       });
@@ -92,13 +100,22 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
     const guild=await client.guilds.fetch(server);
     const channel=await guild.channels.fetch(kin.channel);
     check(channel?.viewable);
-    const definition=selfieCommand.toJSON();
+    const definition=selfieCommand(bot).toJSON();
     const existing=(await guild.commands.fetch()).find(c=>c.name==="selfie" && c.type===1);
     const command=existing ? await guild.commands.edit(existing.id,definition)
       : await guild.commands.create(definition);
     const verified=await guild.commands.fetch(command.id,{force:true});
     check(verified.applicationId===bot && verified.defaultMemberPermissions?.bitfield===0n);
-    check(verified.options.length===2 && verified.options.every(o=>o.type===3 && !o.required));
+    check(verified.options.length===3 && verified.options.every(o=>o.type===3 && !o.required));
+    const partner=verified.options.find(o=>o.name==="with");
+    const expected=new Map(selfieRoster);
+    expected.delete(bot);
+    check(partner && "choices" in partner && partner.choices?.length===17);
+    for(const choice of partner.choices){
+      const id=String(choice.value);
+      check(expected.get(id)?.name===choice.name && expected.delete(id));
+    }
+    check(expected.size===0);
     const details=verified.options.find(o=>o.name==="details");
     check(details && !("choices" in details && details.choices?.length));
     const option=verified.options.find(o=>o.name==="perspective");
