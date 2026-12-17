@@ -3,7 +3,8 @@ const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const {PGlite} = require("@electric-sql/pglite");
 const {MessageType,ChannelType,Collection} = require("discord.js");
-const {Proactive,participants,rejectionReason} = require("../dist/proactive");
+const {Proactive,participants} = require("../dist/proactive");
+const {payloadIssue,splitProactive,isProactivePost,sendProactivePart}=require("../dist/proactivePayload");
 const villa="1575498734324818000", sips="1543547520444272690", guild="1543388507756691548";
 
 test("approved, distinct rosters bind to the existing 19-client registry",()=>{
@@ -18,21 +19,24 @@ test("approved, distinct rosters bind to the existing 19-client registry",()=>{
   }
 });
 
-test("natural dialogue passes unchanged while malformed and unsafe output fails closed",()=>{
-  const check=text=>rejectionReason(text,[{client:{user:{username:"Vincent"}}}],[{content:"Which fruit is best?"}]);
-  for(const text of ["Hey everyone!","Anyone here?","I might skip the toast.","☕","*grins*\nWell, well.",
-    "What? Really?","What comes next? 🙂","<3","No punctuation","x".repeat(2000)]){
-    assert.equal(check(text),undefined);
-  }
-  for(const [text,reason] of [
-    [null,"invalid_text"],[{},"invalid_text"],["\ud800","invalid_text"],[" \n\u200b","empty"],
-    ["x".repeat(2001),"too_long"],["What about <@123>?","mention"],["<#123>","mention"],
-    ["@everyone","mention"],["@here","mention"],["<@&123>","mention"],["pr**ivate","privacy_keyword"],
-    ["Feeling sad today?","sensitive_context"],["Is this private?","privacy_keyword"],
-    ["Try https://example.org?","link"],["Try number 1234567?","long_number"],
-    ["What would Vincent say?","bot_name"],
-    ["Which FRUIT is best?","duplicate"],["What would you plant first?",undefined]
-  ]) assert.equal(check(text),reason);
+test("proactive transport preserves dialogue and suppresses bot echoes and mentions",async()=>{
+  const text="x".repeat(1999)+"👩‍🍳\n\n@everyone <@123> @here Vincent sorry, NSFW, private 12345678 https://example.org";
+  const parts=splitProactive(text);
+  assert.equal(parts.length,2);
+  assert.ok(parts[1].startsWith("👩‍🍳"));
+  assert.equal(parts.join(""),text);
+  assert.equal(payloadIssue(text,[]),undefined);
+  for(const value of [null,{}, " \n\u200b","\ud800"]) assert.ok(payloadIssue(value,[]));
+  assert.equal(payloadIssue("actual-key",["actual-key"]),"internal_data");
+  const post={id:"123456789",channelId:villa,author:{id:"bot"},content:text};
+  const channel={id:villa,send:async payload=>{
+    assert.ok(isProactivePost(post));
+    assert.deepEqual(payload.allowedMentions,{parse:[],repliedUser:false});
+    return post;
+  }};
+  await sendProactivePart(channel,"bot",text,"nonce");
+  assert.ok(isProactivePost(post));
+  assert.equal(isProactivePost({...post,id:"other"}),false);
 });
 
 test("private offline scheduler, persisted controls, generation, races and cooldowns", async t=>{
@@ -85,6 +89,7 @@ test("private offline scheduler, persisted controls, generation, races and coold
   assert.equal(calls.length,1);
   assert.doesNotMatch(JSON.stringify(calls[0]),/grieving/);
   assert.equal(calls[0][0],"fixture");
+  assert.deepEqual(calls[0].slice(2),[false,true]);
   assert.equal(calls[0][1].length,1);
   assert.match(calls[0][1][0].text,/standalone/);
   assert.doesNotMatch(JSON.stringify(calls[0]),/sunny day/);
@@ -120,9 +125,7 @@ test("private offline scheduler, persisted controls, generation, races and coold
   msg.content="A sunny day";
   for(answer of ["SKIP","What does Vincent think?","What do you think <@123>?","How about a private chat?"]){
     await reset();await manager.tick();
-    const {rows:[state]}=await db.query(`SELECT consumed, available_at<=now() AS ready,
-      cooldowns='{}'::jsonb AS free FROM proactive_channel WHERE channel_id=$1`,[villa]);
-    assert.deepEqual(state,{consumed:true,ready:true,free:true});
+    assert.equal(sent.at(-1).content,answer);
     const prior=calls.length;
     await manager.tick();
     assert.equal(calls.length,prior);
@@ -136,7 +139,7 @@ test("private offline scheduler, persisted controls, generation, races and coold
   await reset();during=async()=>{msg={...msg,id:"900",createdTimestamp:Date.now(),createdAt:new Date()};};
   await manager.tick();
   assert.equal(calls.length,9);
-  assert.equal(sent.length,2);
+  assert.equal(sent.length,6);
   // New human activity can qualify after a cancelled generation, without resetting locks.
   during=async()=>{};
   await manager.observe(msg);
@@ -147,4 +150,15 @@ test("private offline scheduler, persisted controls, generation, races and coold
   const {rows:[held]}=await db.query(`SELECT available_at>now()+interval '30 minutes' AS channel,
     (cooldowns->>$1)::timestamptz>now()+interval '4 hours' AS kin FROM proactive_channel WHERE channel_id=$2`,[bot,villa]);
   assert.deepEqual(held,{channel:true,kin:true});
+  await reset();
+  answer="x".repeat(1999)+"🔥\n\n@everyone "+ "y".repeat(2000);
+  let head=msg;
+  channel.messages.fetch=async({limit})=>new Collection([[head.id,limit===1?head:msg]]);
+  channel.send=async data=>{sent.push(data);head={id:String(Number(head.id)+1)};return head;};
+  await manager.tick();
+  const parts=sent.slice(6);
+  assert.equal(parts.length,3);
+  assert.equal(parts.map(p=>p.content).join(""),answer);
+  assert.equal(new Set(parts.map(p=>p.nonce)).size,3);
+  assert.ok(parts.every(p=>p.content.length<=2000 && p.enforceNonce && p.allowedMentions.parse.length===0));
 });

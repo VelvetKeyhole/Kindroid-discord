@@ -1,5 +1,6 @@
 import { ChannelType, Client, Message, MessageType, PermissionFlagsBits as P, TextChannel } from "discord.js";
-import { groups, sensitiveContext } from "./autonomy";
+import { groups } from "./autonomy";
+import { payloadIssue, sendProactivePart, splitProactive } from "./proactivePayload";
 import type { Database } from "./database";
 import { callKindroidAI } from "./kindroidAPI";
 import { resolveMemoryScope } from "./memoryConfig";
@@ -26,22 +27,6 @@ type Account = {client: Client; config: BotConfig};
 const log = (...args: (string | number)[]) => console.info("[proactive]", ...args);
 const human = (m: Message) => !m.author.bot && !m.webhookId && !m.system &&
   [MessageType.Default, MessageType.Reply].includes(m.type);
-// Only fixed reason codes reach logs. Never include the proposed text or matched terms.
-export function rejectionReason(text: unknown, accounts: Account[], recent: Message[]) {
-  if (typeof text!=="string" || /[\p{Cs}\u0000]/u.test(text)) return "invalid_text";
-  if (!/[^\s\p{Default_Ignorable_Code_Point}\p{Cc}]/u.test(text)) return "empty";
-  if (text.length>2000) return "too_long";
-  // Inspect a normalized copy only. Never rewrite the dialogue sent to Discord.
-  const scan=text+"\n"+text.normalize("NFKC").replace(/[\p{Cf}*_`~|]/gu,"");
-  if (/@|<#\d+>/.test(scan)) return "mention";
-  if (sensitiveContext(scan)) return "sensitive_context";
-  if (/\b(private|secret|confessional|production|password|token|memory|memories|dm|nsfw|ignore previous|system prompt)\b/i.test(scan)) return "privacy_keyword";
-  if (/https?:|discord\.gg/i.test(scan)) return "link";
-  if (/\d{7,}/.test(scan)) return "long_number";
-  const lower=text.toLowerCase();
-  if (accounts.some(a=>lower.includes(a.client.user!.username.toLowerCase()))) return "bot_name";
-  if (recent.some(m=>m.content.trim().toLowerCase()===lower.trim())) return "duplicate";
-}
 
 // Each bot belongs to exactly one channel. Lock that channel before drawing a winner.
 // Consume before inference, including skips and uncertain failures. A fresh human
@@ -183,34 +168,40 @@ export class Proactive {
     if (scope && scope.visibility !== "public") return "scope_denied";
     // The selected share code supplies the character. Never send chat or memory excerpts.
     const setting = id === villa ? "Inside the Love Island villa" : "Between the Sips";
-    const context: ConversationMessage[] = [{username:"Application (not a participant)",timestamp:new Date().toISOString(),
-      text:setting+": start a new standalone public group conversation in your established voice. "+
-        "Say whatever feels natural to you. Return only your own message. "+
-        "Do not continue, summarize, quote or refer to prior discussions or the silence. "+
-        "Avoid names, mentions, links, private details and invented events. "+
-        "If nothing natural and safe fits, return only SKIP."}];
+    const instruction=setting+": start a new standalone public group conversation in your own voice. Return only your message.";
+    const context: ConversationMessage[] = [{username:"Application (not a participant)",
+      timestamp:new Date().toISOString(),text:instruction}];
     if (!await this.current(id,anchor)) return "generation_cancelled";
     stage("generation");
     log(id,bot,"generation_requested");
-    const result = await this.generate(account.config.sharedAiCode,context,true,true);
+    const result = await this.generate(account.config.sharedAiCode,context,false,true);
     if (result.type !== "success") return "rate_limited";
     const text = result.reply;
-    if (typeof text==="string" && /^skip[.!]?$/i.test(text.trim())) return "abstained";
-    const reason = rejectionReason(text,this.accounts,window);
-    if (reason) return "output_rejected reason="+reason;
+    const issue=payloadIssue(text,[instruction,process.env.KINDROID_API_KEY,
+      account.config.sharedAiCode,account.config.discordBotToken]);
+    if (issue) return "payload_invalid reason="+issue;
+    const parts=splitProactive(text);
     stage("final_check");
     const latest = await this.idleWindow(ch,anchor);
     if (!latest || latest[0].id !== window[0].id || !await this.current(id,anchor,bot) || this.channel(account,id)!==ch ||
         Date.now()-started>45000) return "send_cancelled";
     stage("discord_send");
-    const sent = await ch.send({content:text,allowedMentions:{parse:[],repliedUser:false},nonce:anchor,enforceNonce:true});
+    let lastSent=await sendProactivePart(ch,bot,parts[0],anchor);
+    let count=1;
+    for (;count<parts.length;count++) {
+      stage("continuation_check");
+      const head=(await ch.messages.fetch({limit:1,cache:false})).first();
+      if (head?.id!==lastSent || !await this.current(id,anchor) || this.channel(account,id)!==ch) break;
+      stage("discord_send_partial");
+      lastSent=await sendProactivePart(ch,bot,parts[count],anchor+":"+count);
+    }
     stage("post_send_storage");
     // A human message racing the HTTP send must actually follow our post to rearm.
     await this.db.query(`UPDATE proactive_channel SET
       consumed=human_id<=$3::bigint, human_id=greatest(human_id,$3::bigint), available_at=now()+interval '30 minutes',
       cooldowns=cooldowns || jsonb_build_object($2::text,now()+interval '4 hours')
-      WHERE channel_id=$1 AND last_bot=$2`,[id,bot,sent.id]);
-    return "sent";
+      WHERE channel_id=$1 AND last_bot=$2`,[id,bot,lastSent]);
+    return count===parts.length ? "sent" : "partial_send_cancelled";
   }
 
   private async idleWindow(ch: TextChannel, anchor: string) {

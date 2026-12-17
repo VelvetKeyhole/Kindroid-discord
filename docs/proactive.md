@@ -19,7 +19,7 @@ On first readiness per channel, the scheduler checks the latest 50 messages for 
 newer human message and uses its original Discord timestamp. It never reopens a
 consumed message. The scheduler verifies the last human message ID and timestamp
 before inference and again before sending. An opportunity
-is consumed before the single generation attempt, including abstentions and failures.
+is consumed before the single generation attempt, including failures.
 Selection and generation alone do not start cooldowns. The scheduler reserves
 the channel and Kin at the final pre-send check.
 It requires new human activity and another 7 minutes of silence to rearm. Successful
@@ -29,5 +29,9 @@ reserve one additional minute. A bot must belong to only one channel roster.
 The stored high-water mark (`human_id`) is a Discord message snowflake, advanced to
 the sent message ID on success. No conversation text is stored in these tables.
 Standalone generation uses the selected Kin's identity and approved setting.
-No conversation excerpts or stored memories enter its prompt. Previous message text
-is used only for exact duplicate rejection. Phase 3 never submits memory extraction jobs.
+No conversation excerpts or stored memories enter its prompt. Phase 3 never submits
+memory extraction jobs. It requests generation with the optional filter off and
+does not review dialogue topics or style. Discord mention parsing is disabled on
+every part. Long responses share one opportunity and use distinct enforced nonces.
+An interruption, pause or permission change stops remaining parts. The shared bot
+process ignores its own proactive posts to prevent automatic name-triggered replies.

@@ -18,6 +18,7 @@ import { supplementConversation } from "./memoryContext";
 import { MemoryExtractionWorker } from "./memoryExtraction";
 import { createMemoryDiagnostic, logMemoryDiagnostic } from "./memoryDiagnostics";
 import type { Reactions } from "./autonomy";
+import { isProactivePost } from "./proactivePayload";
 
 //Bot back and forth (prevent infinite loop but allow for mentioning other bots in conversation)
 type BotConversationChain = {
@@ -198,7 +199,7 @@ async function createDiscordClientForBot(
   // Handle incoming messages
   client.on("messageCreate", (message: Message) => {
     // If the message is from the same bot, skip (avoid self-mention loops)
-    if (message.author.bot && message.author.id === client.user?.id) {
+    if (message.author.bot && (message.author.id === client.user?.id || isProactivePost(message))) {
       return;
     }
     console.log("[MESSAGE META]", {

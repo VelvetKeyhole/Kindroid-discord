@@ -55,7 +55,7 @@ export async function callKindroidAI(
 
     return {
       type: "success",
-      // Proactive output must reject pings before delivery rather than strip them.
+      // Proactive dispatch suppresses pings through Discord's allowed_mentions.
       reply: proactive ? response.data.reply : response.data.reply.replace(/@(everyone|here)/g, ""),
     };
   } catch (error) {
