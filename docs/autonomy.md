@@ -61,9 +61,9 @@ These are cache snapshots. Permissions are also checked at reaction time. No new
 Preview logs `would_react` with bot ID and emoji. Preview can read reply references, but
 never adds reactions or writes to PostgreSQL. Its limits reset on restart.
 
-Human mentions, username matches and same-channel replies to a Kin get a stable 80%
+Human mentions, username matches and same-channel replies to a Kin get a stable 93%
 sample per target. Ordinary conversation, including replies to other humans, gets one
-shared 80% sample and one consistent candidate from matching channel profiles.
+shared 93% sample and one consistent candidate from matching channel profiles.
 If the candidate cannot react, there is no redraw. An English cue matcher prefers
 the existing reply's tone, then the incoming text. Text failures and rate limits still
 allow evaluation. Reactions never request inference. The first two distinct eligible
