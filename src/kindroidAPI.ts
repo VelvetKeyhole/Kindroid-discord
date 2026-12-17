@@ -16,7 +16,8 @@ import {
 export async function callKindroidAI(
   sharedAiCode: string,
   conversation: ConversationMessage[],
-  enableFilter: boolean = false
+  enableFilter: boolean = false,
+  proactive = false
 ): Promise<KindroidAIResult> {
   try {
     if (conversation.length === 0) {
@@ -39,6 +40,7 @@ export async function callKindroidAI(
         enable_filter: enableFilter,
       },
       {
+        ...(proactive ? { timeout: 20000 } : {}),
         headers: {
           Authorization: `Bearer ${process.env.KINDROID_API_KEY!}`,
           "X-Kindroid-Requester": hashedUsername,
@@ -56,6 +58,10 @@ export async function callKindroidAI(
       reply: response.data.reply.replace(/@(everyone|here)/g, ""),
     };
   } catch (error) {
+    if (proactive) {
+      if (axios.isAxiosError(error) && error.response?.status === 429) return { type: "rate_limited" };
+      throw Error("Proactive generation unavailable");
+    }
     console.error("Error calling Kindroid AI:", (error as Error).message);
     if (axios.isAxiosError(error)) {
       const axiosError = error as AxiosError<KindroidResponse>;

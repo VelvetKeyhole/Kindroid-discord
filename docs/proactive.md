@@ -1,0 +1,28 @@
+# Proactive conversations
+
+Apply `migrations/proactive.sql` separately. It starts paused. The application polls
+every 30 seconds. The two readiness counts in `[proactive]` logs are Villa and Sips,
+in that order. The Phase 1 and Phase 2 switches are independent.
+
+Emergency pause in PostgreSQL
+
+```sql
+UPDATE public.proactive_control SET paused=true WHERE singleton;
+```
+
+To resume after review, set `paused=false` on that row. Pause blocks generation and
+dispatch when checked. A request already sent to Discord cannot be withdrawn.
+If starting fresh after a long pause, discard pending opportunities first with
+`UPDATE public.proactive_channel SET consumed=true;` while paused.
+
+Only qualifying human messages observed while enabled arm the timer. The scheduler
+checks recent Discord history before inference and again before sending. An opportunity
+is consumed before the single generation attempt, including abstentions and failures.
+It requires new human activity and another 30 minutes of silence to rearm. Successful
+sends start a one-hour channel limit and four-hour Kin limit. Uncertain attempts
+reserve one additional minute. A bot must belong to only one channel roster.
+
+The stored high-water mark (`human_id`) is a Discord message snowflake, advanced to
+the sent message ID on success. No conversation text is stored in these tables.
+Only an existing public memory binding permits reading eligible continuity notes.
+Phase 3 never submits memory extraction jobs.

@@ -75,9 +75,13 @@ const sensitive = [
   /\b(not (okay|ok|fine)|need help|don['’]?t react|do not react|no reactions?|please stop)\b/i,
 ];
 
+export function sensitiveContext(text: string) {
+  const context = text.normalize("NFKC").replace(/[\u200b-\u200d\ufeff*_~]/g, "").replace(/\s+/g, " ");
+  return sensitive.some(pattern => pattern.test(context));
+}
+
 function recognize(text: string, reply: string) {
-  const context = (text + " " + reply).normalize("NFKC").replace(/[\u200b-\u200d\ufeff*_~]/g, "").replace(/\s+/g, " ");
-  if (sensitive.some(pattern => pattern.test(context))) return;
+  if (sensitiveContext(text + " " + reply)) return;
   const tone = tones.find(([, pattern]) => pattern.test(reply)) ?? tones.find(([, pattern]) => pattern.test(text));
   return tone?.[0];
 }

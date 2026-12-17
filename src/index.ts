@@ -1,5 +1,6 @@
 import dotenv from "dotenv";
-import { initializeAllBots, shutdownAllBots } from "./discordManager";
+import { connectedBots, initializeAllBots, shutdownAllBots } from "./discordManager";
+import { Proactive } from "./proactive";
 import { BotConfig } from "./types";
 import { createDatabase } from "./database";
 import { loadMemoryConfig } from "./memoryConfig";
@@ -122,11 +123,21 @@ async function main(): Promise<void> {
     const reactions = profiles.size ? new Reactions(profiles, socialDb) : undefined;
     const clients = await initializeAllBots(botConfigs, memoryRuntime, reactions);
     const stopActivities = startActivities(clients);
+    let stopProactive: (() => void) | undefined;
+    let proactiveDb: ReturnType<typeof createDatabase> | undefined;
+    if (process.env.DATABASE_URL) {
+      try {
+        proactiveDb = createDatabase();
+        stopProactive = new Proactive(proactiveDb,connectedBots(botConfigs),memoryRuntime).start();
+      } catch { console.warn("[proactive] disabled"); }
+    }
     console.log("All bots initialized successfully!");
 
     // Handle graceful shutdown
     process.on("SIGINT", async () => {
       console.log("\nReceived SIGINT. Shutting down...");
+      stopProactive?.();
+      await proactiveDb?.end();
       stopActivities();
       await shutdownAllBots();
       await socialDb?.end();
@@ -136,6 +147,8 @@ async function main(): Promise<void> {
 
     process.on("SIGTERM", async () => {
       console.log("\nReceived SIGTERM. Shutting down...");
+      stopProactive?.();
+      await proactiveDb?.end();
       stopActivities();
       await shutdownAllBots();
       await socialDb?.end();

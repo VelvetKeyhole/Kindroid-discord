@@ -477,4 +477,12 @@ async function shutdownAllBots(): Promise<void> {
   dmConversationCounts.clear();
 }
 
+// Preserve the authenticated client/config pairing even when another login fails.
+export function connectedBots(configs: BotConfig[]) {
+  return configs.flatMap(config => {
+    const client = activeBots.get(config.id);
+    return client?.user ? [{ client, config }] : [];
+  });
+}
+
 export { initializeAllBots, shutdownAllBots };

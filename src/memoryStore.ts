@@ -167,6 +167,22 @@ export class MemoryStore {
   async retrieve(scope: MemoryScope, terms: string[], at = new Date()): Promise<MemoryRecord[]> {
     if (!Number.isFinite(at.getTime())) throw new Error('Invalid knowledge time');
     const values = await this.bindScope(scope);
+    return this.readEligible(scope,terms,at,values);
+  }
+
+  // Unsolicited posts may read an existing public binding, never create one.
+  async retrievePublic(scope: MemoryScope, terms: string[]): Promise<MemoryRecord[]> {
+    if (scope.visibility !== "public") return [];
+    const values = scopeValues(scope);
+    const match = await this.database.query(
+      `SELECT 1 FROM memory_contexts WHERE ${scopeWhere}
+       AND EXISTS (SELECT FROM memory_kins WHERE id=$1 AND discord_bot_id=$6)`,
+      [...values,scope.discordBotId]);
+    if (!match.rowCount) return [];
+    return this.readEligible(scope,terms,new Date(),values);
+  }
+
+  private async readEligible(scope: MemoryScope, terms: string[], at: Date, values: string[]): Promise<MemoryRecord[]> {
     if (hasPublicLayer(scope)) return (await this.database.query<MemoryRecord>(layeredReadSql(),
       [...values,terms.slice(0,20),scope.visibility,at.toISOString(),scope.publicBase!.contextId,scope.publicBase!.contextType])).rows;
     return (await this.database.query<MemoryRecord>(
