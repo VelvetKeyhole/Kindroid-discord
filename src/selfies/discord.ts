@@ -1,4 +1,4 @@
-import {ChatInputCommandInteraction, Client, MessageFlags, SlashCommandBuilder} from "discord.js";
+import {ChatInputCommandInteraction, Client, Events, MessageFlags, SlashCommandBuilder} from "discord.js";
 import {readFile} from "node:fs/promises";
 import {createHmac} from "node:crypto";
 import {createDatabase} from "../database";
@@ -76,7 +76,7 @@ export async function startSelfiePilot(clients:Client[]) {
     const register=()=>void registerKin(client,pool,key,admins).catch(()=>
       console.warn("[selfie] registration unavailable",client.user?.id));
     if(client.isReady()) register();
-    else client.once("clientReady",register);
+    else client.once(Events.ClientReady,register);
   }
 }
 
