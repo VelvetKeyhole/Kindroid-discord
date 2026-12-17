@@ -1,4 +1,5 @@
 import {accounting,pilotCents,settings,Usage} from "./accounting";
+import {selfieRoster} from "./roster";
 import type {Database} from "../database";
 import {check,readReference,slots,transaction} from "./registry";
 
@@ -32,12 +33,10 @@ export function photoPrompt(req:SelfieRequest,profile:{appearance:string;feature
     "Show this fictional adult "+scenes[req.scene]+" with "+expressions[req.expression]+".",
     req.details ? "Scene details: "+req.details : "",
     "Prioritize image one for facial identity. Use image two for body proportions and image three for facial angles.",
-    "Preserve hairstyle, tattoos and distinguishing features. Keep pose and clothing natural for the setting.",
+    "Preserve hairstyle, tattoos, skin tone and distinguishing features. Follow the scene details for clothing, pose and mood.",
     "Appearance notes: "+profile.appearance+" "+profile.features,
   ].filter(Boolean).join("\n");
 }
-
-const pilotBot="1549286701933789214";
 
 class AccessDenied extends Error {}
 
@@ -78,13 +77,15 @@ export async function reserve(db:Database,req:SelfieRequest) {
     const {rows:[state]}=await db.query(`
       SELECT EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND revision=$2
         AND generation_revision=revision) AS approved,
-        (SELECT count(*)=3 FROM selfie_private.refs WHERE bot_id=$1 AND retired_at IS NULL) AS ready,
+        ARRAY(SELECT slot FROM selfie_private.refs WHERE bot_id=$1 AND retired_at IS NULL) AS active,
         EXISTS(SELECT FROM selfie_private.requests WHERE request_id=$3) AS duplicate,
         EXISTS(SELECT FROM selfie_private.requests WHERE bot_id=$1 AND status='pending') AS pending,
         (SELECT coalesce(sum(reserved_cents),0) FROM selfie_private.requests) AS reserved`,
       [req.bot,req.revision,req.requestId]);
+    const labels={face:"Face",body:"Body",angle:"Secondary Angle"};
+    const missing=slots.filter(slot=>!state.active.includes(slot)).map(slot=>labels[slot]);
+    if(missing.length) throw new ReservationDenied(`Upload these references for ${selfieRoster.get(req.bot)?.name??"this Kin"}: ${missing.join(", ")}.`);
     if(!state.approved) throw new ReservationDenied("The reference revision is not approved for generation.");
-    if(!state.ready) throw new ReservationDenied("An active face, body or angle reference is missing.");
     if(state.duplicate) throw new ReservationDenied("This Discord request was already processed.");
     if(state.pending) throw new ReservationDenied("A previous request for this Kin is still pending. Check /selfie-cost.");
     if(!(Number(state.reserved)+control.reserve_cents<=pilotCents))
@@ -105,9 +106,9 @@ async function approved(db:Database,req:SelfieRequest) {
   return rows[0];
 }
 
-// Only the private Discord handler calls this. Pin consent to Vincent's exact revision.
+// Only the private Discord handler calls this. Consent stays bound to the exact revision.
 export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:string,req:SelfieRequest) {
-  check(req.bot===pilotBot && req.revision===3 && process.env.OPENAI_API_KEY,"Generation disabled");
+  check(selfieRoster.has(req.bot) && process.env.OPENAI_API_KEY,"Generation disabled");
   check(req.kind==="explicit" && req.bot===authenticatedBot && /^[1-9]\d{16,19}$/.test(req.requestId));
   check(Object.prototype.hasOwnProperty.call(scenes,req.scene) &&
     Object.prototype.hasOwnProperty.call(perspectives,req.perspective??"selfie") &&

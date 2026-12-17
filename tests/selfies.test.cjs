@@ -16,10 +16,10 @@ test("private Vincent command binds revision 3 and returns only the generated at
   const file={attachment:Buffer.from("fixture"),name:"selfie.png"};
   const fake=t.mock.method(require("../dist/selfies/generation"),"generateSelfie",async()=>file);
   let reply,released=false;
-  const pool={connect:async()=>({query(){assert.fail();},release(){released=true;}})};
+  const pool={connect:async()=>({query:async()=>({rows:[{revision:3}]}),release(){released=true;}})};
   const i={commandName:"selfie",client:{user:{id}},applicationId:id,user:{id:"admin"},
     guildId:"1543388507756691548",channelId:"1575498734324818000",id:"123456789012345678",
-    memberPermissions:{has:()=>true},options:{getString:()=>null},reply:async()=>{},deferReply:async p=>assert.equal(p.flags,64),
+    appPermissions:{has:()=>true},memberPermissions:{has:()=>true},options:{getString:()=>null},reply:async()=>{},deferReply:async p=>assert.equal(p.flags,64),
     editReply:async p=>{reply=p;}};
   for(const patch of [{channelId:"other"},{user:{id:"other"}},{applicationId:"other"},{memberPermissions:null}])
     await handleSelfie({...i,...patch},pool,key,admins);
@@ -34,6 +34,15 @@ test("private Vincent command binds revision 3 and returns only the generated at
   assert.match(reply.content,/usage_unavailable/);
   assert.match(reply.content,/\$1.75 · 7 attempts/);
   assert.equal(fake.mock.callCount(),1);
+  const {selfieRoster}=require("../dist/selfies/roster");
+  assert.equal(selfieRoster.size,18);
+  assert.equal(selfieRoster.has("1549465035066048722"),false);
+  const adrian="1549569676244287598";
+  const sips={...i,client:{user:{id:adrian}},applicationId:adrian};
+  await handleSelfie(sips,pool,key,admins);
+  assert.equal(fake.mock.callCount(),1);
+  await handleSelfie({...sips,channelId:"1543547520444272690"},pool,key,admins);
+  assert.equal(fake.mock.calls[1].arguments[3].bot,adrian);
 });
 
 test("camera choices preserve scene, expression and appearance",()=>{
@@ -127,12 +136,26 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   try {
     await db.exec("DELETE FROM selfie_private.requests");
     const request={...req,bot:vincent,revision:3};
+    const adrian="1549569676244287598";
+    const empty={...request,bot:adrian,revision:0};
+    await assert.rejects(generateSelfie(db,key,adrian,empty),/Adrian: Face, Body, Secondary Angle/);
+    const second=new ReferenceAdmin(db,key,actor,new Set([actor]),new Set([adrian]));
+    await second.change({...input,bot:adrian,image:await tile("cyan")});
+    await assert.rejects(generateSelfie(db,key,adrian,{...empty,revision:1}),/Adrian: Body, Secondary Angle/);
+    await assert.rejects(generateSelfie(db,key,adrian,request));
+    assert.equal(network.mock.callCount(),0);
+    assert.equal((await db.query("SELECT * FROM selfie_private.requests")).rows.length,0);
     network.mock.mockImplementation(async()=>({status:403,ok:false}));
     await assert.rejects(generateSelfie(db,key,vincent,request),/access denied/);
     assert.equal((await db.query("SELECT reserved_cents FROM selfie_private.requests")).rows[0].reserved_cents,25);
     // A failed attempt stays reserved but does not block a fresh request.
+    const reopened=new ReferenceAdmin(db,key,actor,new Set([actor]),new Set([vincent]));
     network.mock.mockImplementation(async(_,options)=>{
       assert.equal(options.body.getAll("image[]").length,3);
+      for(const [n,slot] of ["face","body","angle"].entries()){
+        const uploaded=options.body.getAll("image[]")[n];
+        assert.deepEqual(Buffer.from(await uploaded.arrayBuffer()),await reopened.view(vincent,slot,n+1));
+      }
       return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}],
         usage:{input_tokens_details:{text_tokens:100,image_tokens:4000},output_tokens:824}})};
     });

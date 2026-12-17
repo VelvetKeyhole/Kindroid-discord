@@ -1,4 +1,5 @@
 import type {Database} from "../database";
+import {selfieRoster} from "./roster";
 
 export const pilotCents=200;
 export const settings={model:"gpt-image-2.6-sunburst",quality:"medium",size:"1024x1024"};
@@ -32,7 +33,7 @@ export async function spendingReport(db:Database) {
     LEFT JOIN selfie_private.requests r ON true WHERE c.singleton ORDER BY r.created_at DESC`);
   const requests=rows.filter(row=>row.bot_id);
   const remaining=Math.max(0,pilotCents-requests.reduce((sum,r)=>sum+r.reserved_cents,0));
-  const name=(id:string)=>id==="1549286701933789214"?"Vincent":id;
+  const name=(id:string)=>selfieRoster.get(id)?.name??id;
   function estimate(items:typeof rows) {
     const priced=items.filter(r=>r.estimated_usd_micros!=null);
     const usd=priced.reduce((sum,r)=>sum+Number(r.estimated_usd_micros),0)/1e6;
