@@ -7,6 +7,7 @@ import { loadMemoryConfig } from "./memoryConfig";
 import { MemoryStore } from "./memoryStore";
 import { loadAutonomy, Reactions } from "./autonomy";
 import { startActivities } from "./activities/manager";
+import { startSelfiePilot } from "./selfies/discord";
 
 dotenv.config();
 
@@ -132,6 +133,7 @@ async function main(): Promise<void> {
       } catch { console.warn("[proactive] disabled"); }
     }
     console.log("All bots initialized successfully!");
+    void startSelfiePilot(clients).catch(()=>console.warn("[selfie] disabled: configuration"));
 
     // Handle graceful shutdown
     process.on("SIGINT", async () => {

@@ -12,6 +12,8 @@
     "lint:fix": "eslint src/**/*.ts --fix",
     "test": "npm run build && node --test tests/activities.test.cjs tests/autonomy.test.cjs tests/proactive.test.cjs tests/memory.test.cjs tests/memoryExtensions.test.cjs tests/memoryGovernance.test.cjs",
     "memory:tools": "npm run build && node dist/memoryTools.js",
+    "selfie:admin": "node dist/selfies/admin.js",
+    "test:selfies": "npm run build && node --test tests/selfies.test.cjs",
     "migrate": "npm run build && node dist/database.js"
   },
   "keywords": [
@@ -38,6 +40,7 @@
     "@typescript-eslint/parser": "^7.0.1",
     "eslint": "^8.57.1",
     "globals": "^15.14.0",
+    "sharp": "0.34.5",
     "ts-node": "^10.9.2",
     "ts-node-dev": "^2.0.0",
     "typescript": "^5.3.3",
