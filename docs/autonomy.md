@@ -63,7 +63,7 @@ never adds reactions or writes to PostgreSQL. Its limits reset on restart.
 
 Only direct human mentions and same-channel replies qualify. An English cue matcher prefers
 the normal successful reply's tone, then the incoming text. It can miss sarcasm or abstain.
-A stable 20% sample per bot and message further reduces reactions. A silent reply can react
+A stable 60% sample per bot and message further reduces reactions. A silent reply can react
 without triggering inference. Name alone never qualifies. The first two distinct eligible
 Kins to reserve a message may react. Duplicate deliveries and failed sends cannot open
 another slot. Preview shares slots within one process. Live workers share PostgreSQL.

@@ -82,9 +82,9 @@ function choose(profile: Profile, text: string, reply: string) {
   return tone && profile.emoji[tone[0]];
 }
 
-// Stable 20% sample: re-delivered events never get another lottery draw.
+// Stable 60% sample: re-delivered events never get another lottery draw.
 function sample(bot: string, message: string) {
-  return createHash("sha256").update(bot + ":" + message).digest().readUInt32BE() / 2 ** 32 < 0.2;
+  return createHash("sha256").update(bot + ":" + message).digest().readUInt32BE() / 2 ** 32 < 0.6;
 }
 
 const required = {
