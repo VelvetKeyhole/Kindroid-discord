@@ -55,7 +55,8 @@ export async function callKindroidAI(
 
     return {
       type: "success",
-      reply: response.data.reply.replace(/@(everyone|here)/g, ""),
+      // Proactive output must reject pings before delivery rather than strip them.
+      reply: proactive ? response.data.reply : response.data.reply.replace(/@(everyone|here)/g, ""),
     };
   } catch (error) {
     if (proactive) {

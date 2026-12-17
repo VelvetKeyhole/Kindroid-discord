@@ -18,15 +18,19 @@ test("approved, distinct rosters bind to the existing 19-client registry",()=>{
   }
 });
 
-test("output diagnostics use fixed reason codes without loosening safeguards",()=>{
+test("natural dialogue passes unchanged while malformed and unsafe output fails closed",()=>{
   const check=text=>rejectionReason(text,[{client:{user:{username:"Vincent"}}}],[{content:"Which fruit is best?"}]);
+  for(const text of ["Hey everyone!","Anyone here?","I might skip the toast.","☕","*grins*\nWell, well.",
+    "What? Really?","What comes next? 🙂","<3","No punctuation","x".repeat(2000)]){
+    assert.equal(check(text),undefined);
+  }
   for(const [text,reason] of [
-    ["Ready?","too_short"],["x".repeat(240)+"?","too_long"],["Which\nfruit is best?","multiline"],
-    ["What about <@123>?","mention_or_angle_bracket"],["*smiles* What now?","markup"],
-    ["What comes next? 🙂","missing_final_question_mark"],["What? Really?","multiple_question_marks"],
+    [null,"invalid_text"],[{},"invalid_text"],["\ud800","invalid_text"],[" \n\u200b","empty"],
+    ["x".repeat(2001),"too_long"],["What about <@123>?","mention"],["<#123>","mention"],
+    ["@everyone","mention"],["@here","mention"],["<@&123>","mention"],["pr**ivate","privacy_keyword"],
     ["Feeling sad today?","sensitive_context"],["Is this private?","privacy_keyword"],
     ["Try https://example.org?","link"],["Try number 1234567?","long_number"],
-    ["Is anyone here?","blocked_phrase"],["What would Vincent say?","bot_name"],
+    ["What would Vincent say?","bot_name"],
     ["Which FRUIT is best?","duplicate"],["What would you plant first?",undefined]
   ]) assert.equal(check(text),reason);
 });
@@ -36,7 +40,7 @@ test("private offline scheduler, persisted controls, generation, races and coold
   t.after(()=>db.close());
   await db.exec(readFileSync("migrations/proactive.sql","utf8"));
   const bot=participants[villa][0], sent=[], calls=[];
-  let allowed=true, during=async()=>{}, answer="What would you grow on a sunny windowsill?";
+  let allowed=true, during=async()=>{}, answer="*grins*\nCoffee first. ☕";
   let older=[];
   const channel={id:villa,guildId:guild,type:ChannelType.GuildText,name:"villa",
     guild:{available:true,members:{me:{id:bot}},roles:{everyone:{}}},
@@ -85,6 +89,7 @@ test("private offline scheduler, persisted controls, generation, races and coold
   assert.match(calls[0][1][0].text,/standalone/);
   assert.doesNotMatch(JSON.stringify(calls[0]),/sunny day/);
   assert.equal(sent.length,1);
+  assert.equal(sent[0].content,answer);
   assert.deepEqual(sent[0].allowedMentions,{parse:[],repliedUser:false});
   assert.equal(sent[0].enforceNonce,true);
   const {rows:[limits]}=await db.query(`SELECT available_at-now() BETWEEN interval '29 minutes' AND interval '30 minutes' AS spacing,
