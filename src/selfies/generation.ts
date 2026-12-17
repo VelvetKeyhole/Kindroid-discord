@@ -9,6 +9,12 @@ const scenes={
   beach:"on a beach",
 };
 const expressions={smile:"a relaxed smile",neutral:"a calm expression",playful:"a playful grin"};
+export const perspectives={
+  selfie:"A natural front-facing phone selfie taken at arm's length by the subject.",
+  mirror:"A mirror photograph taken by the subject. Show the phone in the reflection without hiding the face.",
+  candid:"An unposed third-person photograph captured by someone nearby in a spontaneous moment.",
+  third_person:"A deliberately composed external-camera photograph framing the subject and surrounding scene.",
+};
 export interface SelfieRequest {
   kind:"explicit";
   bot:string;
@@ -16,6 +22,19 @@ export interface SelfieRequest {
   revision:number;
   scene:keyof typeof scenes;
   expression:keyof typeof expressions;
+  perspective?:keyof typeof perspectives;
+  details?:string;
+}
+
+export function photoPrompt(req:SelfieRequest,profile:{appearance:string;features:string}) {
+  return [
+    perspectives[req.perspective??"selfie"],
+    "Show this fictional adult "+scenes[req.scene]+" with "+expressions[req.expression]+".",
+    req.details ? "Scene details: "+req.details : "",
+    "Prioritize image one for facial identity. Use image two for body proportions and image three for facial angles.",
+    "Preserve hairstyle, tattoos and distinguishing features. Keep pose and clothing natural for the setting.",
+    "Appearance notes: "+profile.appearance+" "+profile.features,
+  ].filter(Boolean).join("\n");
 }
 
 const pilotBot="1549286701933789214";
@@ -70,7 +89,7 @@ export async function reserve(db:Database,req:SelfieRequest) {
 }
 
 async function approved(db:Database,req:SelfieRequest) {
-  const {rows}=await db.query(`SELECT appearance,features FROM selfie_private.identities, selfie_private.control
+  const {rows}=await db.query<{appearance:string;features:string}>(`SELECT appearance,features FROM selfie_private.identities, selfie_private.control
     WHERE singleton AND NOT paused AND bot_id=$1 AND revision=$2 AND generation_revision=revision`,
   [req.bot,req.revision]);
   check(rows.length===1);
@@ -82,6 +101,7 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
   check(req.bot===pilotBot && req.revision===3 && process.env.OPENAI_API_KEY,"Generation disabled");
   check(req.kind==="explicit" && req.bot===authenticatedBot && /^[1-9]\d{16,19}$/.test(req.requestId));
   check(Object.prototype.hasOwnProperty.call(scenes,req.scene) &&
+    Object.prototype.hasOwnProperty.call(perspectives,req.perspective??"selfie") &&
     Object.prototype.hasOwnProperty.call(expressions,req.expression));
   await reserve(db,req);
   const images:Buffer[]=[];
@@ -94,11 +114,7 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
       images.push(bytes);
     }
     const profile=await approved(db,req);
-    const prompt="Create a natural solo phone selfie of this fictional adult "+
-      scenes[req.scene]+" with "+expressions[req.expression]+". Prioritize the first reference for facial "+
-      "identity and distinctive features. Use image two for body proportions and image three for facial angles. "+
-      "Use a relaxed candid pose and clothing consistent with the references and setting. "+
-      "Appearance notes: "+profile.appearance+" "+profile.features;
+    const prompt=photoPrompt(req,profile);
     const attachment=await edit(prompt,images,value=>{usage=accounting(value);});
     status="complete";
     await approved(db,req);

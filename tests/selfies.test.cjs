@@ -26,7 +26,7 @@ test("private Vincent command binds revision 3 and returns only the generated at
   assert.equal(fake.mock.callCount(),0);
   await handleSelfie(i,pool,key,admins);
   assert.deepEqual(fake.mock.calls[0].arguments[3],{bot:id,revision:3,requestId:i.id,
-    kind:"explicit",scene:"kitchen",expression:"neutral"});
+    kind:"explicit",scene:"kitchen",expression:"neutral",perspective:"selfie",details:undefined});
   assert.ok(released);
   assert.deepEqual(reply.files,[file]);
   pool.query=async()=>({rows:[{bot_id:id,created_at:new Date(),reserved_cents:25,reserve_cents:25,status:"complete"}]});
@@ -34,6 +34,22 @@ test("private Vincent command binds revision 3 and returns only the generated at
   assert.match(reply.content,/usage_unavailable/);
   assert.match(reply.content,/\$1.75 · 7 attempts/);
   assert.equal(fake.mock.callCount(),1);
+});
+
+test("camera choices preserve scene, expression and appearance",()=>{
+  const {photoPrompt}=require("../dist/selfies/generation");
+  const {selfieCommand}=require("../dist/selfies/discord");
+  const choices=selfieCommand.toJSON().options.find(o=>o.name==="perspective").choices;
+  assert.deepEqual(choices.map(c=>c.value),["selfie","mirror","candid","third_person"]);
+  const req={scene:"beach",expression:"playful",details:"at sunset"};
+  const profile={appearance:"fixture",features:"sample"};
+  assert.match(photoPrompt(req,profile),/front-facing phone selfie/);
+  for(const [perspective,pattern] of Object.entries({selfie:/arm's length/,mirror:/reflection/,candid:/unposed/,third_person:/external-camera/})){
+    const prompt=photoPrompt({...req,perspective},profile);
+    assert.match(prompt,pattern);
+    assert.match(prompt,/beach.*playful grin.*at sunset.*hairstyle, tattoos.*fixture sample/s);
+    if(["candid","third_person"].includes(perspective))assert.doesNotMatch(prompt,/selfie|mirror|phone/i);
+  }
 });
 
 test("encrypted admin registry, revision isolation, restart and locked generation",async t=>{

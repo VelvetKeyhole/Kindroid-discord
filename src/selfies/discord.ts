@@ -3,7 +3,7 @@ import {readFile} from "node:fs/promises";
 import {createDatabase} from "../database";
 import {check,readReference,slots} from "./registry";
 import type {Pool} from "pg";
-import {generateSelfie, SelfieRequest} from "./generation";
+import {generateSelfie, perspectives, SelfieRequest} from "./generation";
 import {spendingReport} from "./accounting";
 
 const vincent = "1549286701933789214";
@@ -15,7 +15,10 @@ export const selfieCommand = new SlashCommandBuilder().setName("selfie")
   .addStringOption(o=>o.setName("scene").setDescription("Setting").addChoices(
     ...["kitchen","beach","indoors","outdoors"].map(value=>({name:value,value}))))
   .addStringOption(o=>o.setName("expression").setDescription("Expression").addChoices(
-    ...["neutral","smile","playful"].map(value=>({name:value,value}))));
+    ...["neutral","smile","playful"].map(value=>({name:value,value}))))
+  .addStringOption(o=>o.setName("perspective").setDescription("Camera perspective (default: selfie)").addChoices(
+    ...Object.keys(perspectives).map(value=>({name:value,value}))))
+  .addStringOption(o=>o.setName("details").setDescription("Optional scene details sent to OpenAI"));
 
 export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key:Buffer,
   admins:ReadonlySet<string>) {
@@ -39,6 +42,8 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
         kind:"explicit",bot:vincent,revision:3,requestId:i.id,
         scene:(i.options.getString("scene")??"kitchen") as SelfieRequest["scene"],
         expression:(i.options.getString("expression")??"neutral") as SelfieRequest["expression"],
+        perspective:(i.options.getString("perspective")??"selfie") as SelfieRequest["perspective"],
+        details:i.options.getString("details")??undefined,
       });
     } finally { db.release(); }
     await i.editReply({files:[file],allowedMentions:{parse:[]}});
@@ -88,6 +93,9 @@ export async function startSelfiePilot(clients:Client[]) {
       : await guild.commands.create(definition);
     const verified=await guild.commands.fetch(command.id,{force:true});
     check(verified.applicationId===vincent && verified.defaultMemberPermissions?.bitfield===0n);
+    const option=verified.options.find(o=>o.name==="perspective");
+    check(option && "choices" in option && option.choices?.map(c=>c.value).join()===Object.keys(perspectives).join());
+    console.info("[selfie] verified perspectives",Object.keys(perspectives).join(" "));
     let costId:string|undefined;
     client.on("interactionCreate",i=>{
       if(i.isChatInputCommand() && (i.commandId===command.id || i.commandId===costId))
