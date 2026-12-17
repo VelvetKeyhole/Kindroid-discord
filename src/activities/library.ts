@@ -36,7 +36,7 @@ export const vincent: Profile = {
   approvedEnvironment: villa,
   capabilities: ["villa", "kitchen", "quiet", "shared", "beach"],
   enabled: true,
-  dryRun: true,
+  dryRun: false,
   library: [
     entry(1, "Preparing dinner", "Culinary", ["kitchen"], "ordinary", [17, 21]),
     entry(2, "Experimenting with a new recipe", "Culinary", ["kitchen"]),

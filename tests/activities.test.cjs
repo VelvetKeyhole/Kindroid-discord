@@ -4,12 +4,12 @@ const { readFileSync } = require("node:fs");
 const { Client, ClientUser, ActivityType } = require("discord.js");
 const { PGlite } = require("@electric-sql/pglite");
 const { vincent, eligible, selectActivity, formatActivity } = require("../dist/activities/library");
-const { ActivityManager, settings } = require("../dist/activities/manager");
+const { ActivityManager, settings, pilotProfiles } = require("../dist/activities/manager");
 const { ActivityStore } = require("../dist/activities/store");
 
 const minute = 60000, start = Date.UTC(2026, 11, 16, 18);
 const config = settings({ACTIVITIES_ENABLED:"true", ACTIVITIES_PAUSED:"false", ACTIVITIES_TIMEZONE:"UTC"});
-const live = {...config,dryRun:false}, unlocked = {...vincent,dryRun:false};
+const live = {...config,dryRun:false}, unlocked = vincent;
 const second = {...vincent,bot:"222222222222222222"};
 function client(profile = vincent) {
   const updates = [];
@@ -33,7 +33,7 @@ test("approved library serializes through real discord.js with no network or dup
   let packet;
   c.ws.broadcast = p => { packet=p.d; };
   assert.equal(vincent.library.length,21);
-  assert.equal(vincent.dryRun,true);
+  assert.equal(vincent.dryRun,false);
   for(const a of vincent.library) {
     assert.ok(a.text.length < 60);
     c.user.setPresence({activities:[formatActivity(a)]});
@@ -44,6 +44,44 @@ test("approved library serializes through real discord.js with no network or dup
     assert.equal(rendered,a.text);
   }
   assert.throws(()=>formatActivity({...vincent.library[0],type:"Watching"}));
+});
+
+test("pilot permits only Vincent and exact VIN-12 across 19 clients and blocks repeats",async t=>{
+  const events=logs(t);
+  const profiles=pilotProfiles();
+  assert.deepEqual(profiles.map(p=>p.bot),["1549286701933789214"]);
+  const [pilot]=profiles;
+  assert.equal(pilot.dryRun,false);
+  assert.deepEqual(pilot.library.map(a=>a.id),["VIN-12"]);
+  assert.equal(vincent.library.length,21);
+  for(let h=0;h<24;h++) assert.deepEqual(eligible(pilot,h).map(a=>a.id),["VIN-12"]);
+  const c=client();
+  const others=Array.from({length:18},(_,i)=>client({bot:String(2000000000000000000n+BigInt(i))}));
+  const manager=new ActivityManager(live,profiles,[...others,c],store(),()=>0,start);
+  await manager.tick(start+6*minute);
+  await manager.tick(start+367*minute);
+  assert.deepEqual(c.updates,[[{type:ActivityType.Custom,name:"Custom Status",state:"Cleaning up the kitchen"}]]);
+  assert.ok(others.every(other=>other.updates.length===0));
+  assert.equal(events("client_matched").length,1);
+  assert.equal(events("repeat_or_tone_blocked").length,1);
+});
+
+test("pilot global preview and database pause each prevent reservations and presence",async t=>{
+  const events=logs(t), c=client();
+  const pg=new PGlite();
+  t.after(()=>pg.close());
+  await pg.exec(readFileSync("migrations/activities.sql","utf8"));
+  const db=new ActivityStore(pg);
+  assert.equal(await db.mode(),"pause");
+  await new ActivityManager(live,pilotProfiles(),[c],db,()=>0,start).tick(start+31*minute);
+  assert.equal(events("pause").length,1);
+  assert.equal(await db.read(vincent.bot),undefined);
+  const mockStore=store();
+  const reserve=t.mock.method(mockStore,"reserve");
+  await new ActivityManager(config,pilotProfiles(),[c],mockStore,()=>0,start).tick(start+31*minute);
+  assert.equal(reserve.mock.callCount(),0);
+  assert.equal(events("would_set")[0][3],"VIN-12");
+  assert.equal(c.updates.length,0);
 });
 
 test("villa capabilities and local hours restrict approved IDs", () => {
@@ -106,7 +144,7 @@ test("disabled defaults, invalid variables and invalid profiles fail closed", as
 
 test("both dry-run locks independently prevent publication; unmatched Kins remain isolated",async t=>{
   const events=logs(t), c=client(), other=client(second);
-  for(const [flags,p] of [[config,unlocked],[live,vincent]]) {
+  for(const [flags,p] of [[config,unlocked],[live,{...vincent,dryRun:true}]]) {
     const manager=new ActivityManager({...flags,clock:undefined},[p],[c,other],undefined,()=>0,start);
     await manager.tick(start);
     await manager.tick(start+179*minute);
