@@ -12,6 +12,7 @@ const guild = "1543388507756691548";
 const villa = groups.island.futureChannel;
 const sips = groups.deepspace.futureChannel;
 const idleMinutes = 7;
+const kinCooldownMinutes = 60;
 export const participants: Record<string, string[]> = {
   [villa]: [
     "1549286701933789214", "1566677727313006654", "1565179790552604762", // Vincent, Carl, Danté
@@ -183,7 +184,7 @@ export class Proactive {
     const parts=splitProactive(text);
     stage("final_check");
     const latest = await this.idleWindow(ch,anchor);
-    if (!latest || latest[0].id !== window[0].id || !await this.current(id,anchor,bot) || this.channel(account,id)!==ch ||
+    if (!latest || latest[0]?.id !== window[0]?.id || !await this.current(id,anchor,bot) || this.channel(account,id)!==ch ||
         Date.now()-started>45000) return "send_cancelled";
     stage("discord_send");
     // Several independent initiations can now share the same human anchor.
@@ -201,7 +202,7 @@ export class Proactive {
     // A bot send never changes the human inactivity clock.
     await this.db.query(`UPDATE proactive_channel SET
       consumed=false, available_at=now(),
-      cooldowns=cooldowns || jsonb_build_object($2::text,now()+interval '4 hours')
+      cooldowns=cooldowns || jsonb_build_object($2::text,now()+interval '${kinCooldownMinutes} minutes')
       WHERE channel_id=$1 AND last_bot=$2`,[id,bot]);
     return count===parts.length ? "sent" : "partial_send_cancelled";
   }
@@ -211,9 +212,9 @@ export class Proactive {
       .sort((a,b)=>b.createdTimestamp-a.createdTimestamp);
     const last = messages.find(human);
     // Older deployments advanced human_id to the bot's send ID. A newer human
-    // still cancels. After 50 bot posts the persisted human timestamp governs.
+    // still cancels. If no human is visible, claim already checked observed_at.
     if (last ? BigInt(last.id)<=BigInt(anchor) && Date.now()-last.createdTimestamp>=idleMinutes*60000
-      : messages.length===50) return messages;
+      : BigInt(anchor)>0n) return messages;
   }
 
   private async current(id: string, anchor: string, sendingBot?: string) {
@@ -223,7 +224,7 @@ export class Proactive {
     // for an uncertain Discord result until a confirmed send sets exact deadlines.
     const {rows} = sendingBot ? await this.db.query(`UPDATE proactive_channel
       SET available_at=now()+interval '1 minute',
-          cooldowns=cooldowns || jsonb_build_object($3::text,now()+interval '241 minutes')
+          cooldowns=cooldowns || jsonb_build_object($3::text,now()+interval '${kinCooldownMinutes+1} minutes')
       ${guard} AND last_bot=$3 AND available_at>now()
         AND coalesce((cooldowns->>$3::text)::timestamptz,'-infinity')<=now()
       RETURNING 1`,[id,anchor,sendingBot])

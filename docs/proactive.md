@@ -18,7 +18,7 @@ newer human message and uses its original Discord timestamp. After seven minutes
 of human inactivity each poll can select one eligible Kin per channel, even
 without a reply. The scheduler checks for human activity again before sending.
 The one-minute in-flight reservation releases immediately on success. Only
-the sending Kin enters a four-hour cooldown. Uncertain sends reserve one
+the sending Kin enters a 60-minute cooldown. Uncertain sends reserve one
 additional minute. A bot must belong to only one channel roster.
 
 Only human messages now advance `human_id`. No conversation text is stored in these tables.

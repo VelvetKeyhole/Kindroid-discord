@@ -98,7 +98,7 @@ test("private offline scheduler, persisted controls, generation, races and coold
   assert.deepEqual(sent[0].allowedMentions,{parse:[],repliedUser:false});
   assert.equal(sent[0].enforceNonce,true);
   const {rows:[limits]}=await db.query(`SELECT available_at<=now() AS available,
-    (cooldowns->>$1)::timestamptz > now()+interval '239 minutes' AS kin
+    (cooldowns->>$1)::timestamptz-now() BETWEEN interval '59 minutes' AND interval '60 minutes' AS kin
     FROM proactive_channel WHERE channel_id=$2`,[bot,villa]);
   assert.deepEqual(limits,{available:true,kin:true});
   await make().observe(msg);
@@ -119,7 +119,7 @@ test("private offline scheduler, persisted controls, generation, races and coold
   await reset();
   await db.exec("UPDATE proactive_channel SET available_at=now()+interval '1 minute'");
   await manager.tick();
-  await db.query("UPDATE proactive_channel SET available_at=now(),cooldowns=jsonb_build_object($1::text,now()+interval '4 hours')",[bot]);
+  await db.query("UPDATE proactive_channel SET available_at=now(),cooldowns=jsonb_build_object($1::text,now()+interval '60 minutes')",[bot]);
   await make().tick();
   assert.equal(calls.length,2);
   msg.content="A sunny day";
@@ -149,7 +149,7 @@ test("private offline scheduler, persisted controls, generation, races and coold
   await manager.tick();
   assert.equal(calls.length,10);
   const {rows:[held]}=await db.query(`SELECT available_at>now() AS channel,
-    (cooldowns->>$1)::timestamptz>now()+interval '4 hours' AS kin FROM proactive_channel WHERE channel_id=$2`,[bot,villa]);
+    (cooldowns->>$1)::timestamptz-now() BETWEEN interval '60 minutes' AND interval '61 minutes' AS kin FROM proactive_channel WHERE channel_id=$2`,[bot,villa]);
   assert.deepEqual(held,{channel:true,kin:true});
   await reset();
   answer="x".repeat(1999)+"🔥\n\n@everyone "+ "y".repeat(2000);
@@ -167,7 +167,8 @@ test("private offline scheduler, persisted controls, generation, races and coold
   // initiations can succeed without replies, then every Kin is cooling down.
   await reset();
   await db.exec("UPDATE proactive_channel SET consumed=true,human_id=human_id+1");
-  channel.messages.fetch=async()=>new Collection([[msg.id,msg]]);
+  // Human message deleted, only a recent bot post remains in Discord.
+  channel.messages.fetch=async()=>new Collection([["999",{...msg,id:"999",author:{bot:true},createdTimestamp:Date.now()}]]);
   const accounts=participants[villa].slice(0,3).map(id=>{
     const ch={...channel,guild:{...channel.guild,members:{me:{id}}}};
     return {config,client:{...client,user:{id},channels:{cache:new Map([[villa,ch]])}}};
