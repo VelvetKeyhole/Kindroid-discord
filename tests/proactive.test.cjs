@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const {PGlite} = require("@electric-sql/pglite");
 const {MessageType,ChannelType,Collection} = require("discord.js");
-const {Proactive,participants} = require("../dist/proactive");
+const {Proactive,participants,rejectionReason} = require("../dist/proactive");
 const villa="1575498734324818000", sips="1543547520444272690", guild="1543388507756691548";
 
 test("approved, distinct rosters bind to the existing 19-client registry",()=>{
@@ -16,6 +16,19 @@ test("approved, distinct rosters bind to the existing 19-client registry",()=>{
   for(const p of registry.filter(p=>all.includes(p.bot))){
     assert.ok(participants[p.environment==="love-island-villa"?villa:sips].includes(p.bot));
   }
+});
+
+test("output diagnostics use fixed reason codes without loosening safeguards",()=>{
+  const check=text=>rejectionReason(text,[{client:{user:{username:"Vincent"}}}],[{content:"Which fruit is best?"}]);
+  for(const [text,reason] of [
+    ["Ready?","too_short"],["x".repeat(240)+"?","too_long"],["Which\nfruit is best?","multiline"],
+    ["What about <@123>?","mention_or_angle_bracket"],["*smiles* What now?","markup"],
+    ["What comes next? 🙂","missing_final_question_mark"],["What? Really?","multiple_question_marks"],
+    ["Feeling sad today?","sensitive_context"],["Is this private?","privacy_keyword"],
+    ["Try https://example.org?","link"],["Try number 1234567?","long_number"],
+    ["Is anyone here?","blocked_phrase"],["What would Vincent say?","bot_name"],
+    ["Which FRUIT is best?","duplicate"],["What would you plant first?",undefined]
+  ]) assert.equal(check(text),reason);
 });
 
 test("private offline scheduler, persisted controls, generation, races and cooldowns", async t=>{

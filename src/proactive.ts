@@ -26,8 +26,24 @@ type Account = {client: Client; config: BotConfig};
 const log = (...args: (string | number)[]) => console.info("[proactive]", ...args);
 const human = (m: Message) => !m.author.bot && !m.webhookId && !m.system &&
   [MessageType.Default, MessageType.Reply].includes(m.type);
-const unsafe = (text: string) => sensitiveContext(text) ||
-  /\b(private|secret|confessional|production|password|token|memory|memories|dm|nsfw|ignore previous|system prompt)\b|https?:|discord\.gg|\d{7,}/i.test(text);
+// Only fixed reason codes reach logs. Never include the proposed text or matched terms.
+export function rejectionReason(text: string, accounts: Account[], recent: Message[]) {
+  if (text.length<10) return "too_short";
+  if (text.length>240) return "too_long";
+  if (/[\r\n]/.test(text)) return "multiline";
+  if (/[@<>]/.test(text)) return "mention_or_angle_bracket";
+  if (/[*`]/.test(text)) return "markup";
+  if (!text.endsWith("?")) return "missing_final_question_mark";
+  if (text.indexOf("?")!==text.length-1) return "multiple_question_marks";
+  if (sensitiveContext(text)) return "sensitive_context";
+  if (/\b(private|secret|confessional|production|password|token|memory|memories|dm|nsfw|ignore previous|system prompt)\b/i.test(text)) return "privacy_keyword";
+  if (/https?:|discord\.gg/i.test(text)) return "link";
+  if (/\d{7,}/.test(text)) return "long_number";
+  if (/\b(skip|everyone|anyone here|anyone around|how is everybody)\b/i.test(text)) return "blocked_phrase";
+  const lower=text.toLowerCase();
+  if (accounts.some(a=>lower.includes(a.client.user!.username.toLowerCase()))) return "bot_name";
+  if (recent.some(m=>m.content.trim().toLowerCase()===lower)) return "duplicate";
+}
 
 // Each bot belongs to exactly one channel. Lock that channel before drawing a winner.
 // Consume before inference, including skips and uncertain failures. A fresh human
@@ -172,6 +188,8 @@ export class Proactive {
     const context: ConversationMessage[] = [{username:"Application (not a participant)",timestamp:new Date().toISOString(),
       text:setting+": start a new standalone public group conversation in your established voice. "+
         "Draw on your interests to ask one fresh, short, specific question anyone can answer. "+
+        "Return only the question on one plain-text line, 10 to 240 characters, with exactly one ? at the end. "+
+        "No markdown, speaker labels, links or trailing emojis. "+
         "Do not continue, summarize, quote or refer to prior discussions or the silence. "+
         "No names, mentions, greetings, reminders, stage directions, private details, quotes or invented events. "+
         "If nothing natural and safe fits, return only SKIP."}];
@@ -182,10 +200,8 @@ export class Proactive {
     if (result.type !== "success") return "rate_limited";
     const text = result.reply.trim();
     if (/^skip[.!]?$/i.test(text)) return "abstained";
-    if (text.length<10 || text.length>240 || !/^[^?\r\n@<>*`]+\?$/.test(text) || unsafe(text) ||
-        /\b(skip|everyone|anyone here|anyone around|how is everybody)\b/i.test(text) ||
-        this.accounts.some(a=>text.toLowerCase().includes(a.client.user!.username.toLowerCase())) ||
-        window.some(m=>m.content.trim().toLowerCase()===text.toLowerCase())) return "output_rejected";
+    const reason = rejectionReason(text,this.accounts,window);
+    if (reason) return "output_rejected reason="+reason;
     stage("final_check");
     const latest = await this.idleWindow(ch,anchor);
     if (!latest || latest[0].id !== window[0].id || !await this.current(id,anchor,bot) || this.channel(account,id)!==ch ||
