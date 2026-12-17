@@ -18,6 +18,9 @@ const tones = [
   ["amused", /\b(lol|lmao|ha(ha)+|hilarious|hehe)\b|😂|🤣/i, ["😂","🤣","😏","😄"]],
   ["warm", /\b(thanks|thank you|appreciate you|love you|so sweet)\b|❤️|🥰/i, ["❤️","🥰","🫶","😊","🤍"]],
   ["surprised", /\b(wow|no way|omg)\b|😮/i, ["👀","😮","😳","🤯"]],
+  ["agreement", /\b(i agree|exactly right|couldn['’]t agree more)\b/i, ["👍","💯","🤝"]],
+  ["encouragement", /\b(you got this|you['’]ve got this|good luck|rooting for you)\b/i, ["💪","🍀","🙌"]],
+  ["curious", /\b(tell me more|now i['’]m curious|what happens next)\b/i, ["🤔","🧐","👂"]],
 ] as const;
 
 type Profile = {
@@ -90,6 +93,8 @@ const required = {
 };
 
 const restricted = /private|confessional|production|staff.only|mod.only/i;
+const villaGuild = "1543388507756691548";
+const villaChannel = "1575498734324818000";
 
 export class Reactions {
   private preview = new Map<string, number[]>();
@@ -118,10 +123,11 @@ export class Reactions {
   }
 
   private channelIssue(channel: TextChannel, bot: string) {
+    const villa = channel.guildId === villaGuild && channel.id === villaChannel;
     if (this.invalidScopes || this.denied.has(channel.id) ||
         (channel.parentId && (this.denied.has(channel.parentId) || !channel.parent)) ||
         restricted.test(channel.name) || restricted.test(channel.parent?.name ?? "") ||
-        !channel.permissionsFor(channel.guild.roles.everyone)?.has(P.ViewChannel)) return "restricted_channel";
+        (!villa && !channel.permissionsFor(channel.guild.roles.everyone)?.has(P.ViewChannel))) return "restricted_channel";
     const permissions = channel.permissionsFor(bot);
     const missing = Object.entries(required).filter(([, bit]) => !permissions?.has(bit)).map(([key]) => key);
     return missing.length ? "missing_permission " + missing.join(",") : undefined;
@@ -139,6 +145,19 @@ export class Reactions {
       for (const client of clients) {
         if (client.user && isMember(client, guildId)) {
           console.info("[autonomy] bot_identity", client.user.id, JSON.stringify(client.user.username), "guild", guildId);
+          // Readiness only. Never add an unconfigured account to the reaction profiles.
+          if (guildId === villaGuild && !this.profiles.get(client.user.id)?.channels.includes(villaChannel)) {
+            try {
+              const channel = client.channels.cache.get(villaChannel);
+              const issue = channel?.type === ChannelType.GuildText && channel.guildId === villaGuild
+                ? this.channelIssue(channel, client.user.id) : "channel_unavailable";
+              console.info("[autonomy] villa_check", client.user.id, issue ?? "permissions_ready");
+            } catch {
+              console.warn("[autonomy] villa_check", client.user.id, "channel_check_failed");
+            }
+          }
+        } else if (client.user && guildId === villaGuild && /^[xz]avier$/i.test(client.user.username)) {
+          console.info("[autonomy] membership_unverified", client.user.id, JSON.stringify(client.user.username), guildId);
         }
       }
     }

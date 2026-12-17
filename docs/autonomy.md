@@ -26,10 +26,11 @@ AUTONOMY_KINS={"BOT_USER_ID":{"group":"island","guild":"SERVER_ID","channels":["
 Use raw JSON for the last value. IDs must be strings. Missing flags default to disabled,
 paused or preview only. Restart to load environment changes. Invalid profiles disable all
 reactions. Remove a bot key to opt out. Explicitly approve each bot, guild and channel.
-Only ordinary guild text channels visible to @everyone are supported. Threads, restricted
+Only ordinary guild text channels are supported. Threads, restricted
 names and nonpublic channel/category mappings in MEMORY_CONTEXTS are vetoed.
-The public visibility check can also exclude role-gated villa channels. Check diagnostics
-before releasing. Visibility alone never opts a channel in.
+Visibility to @everyone is required except in server 1543388507756691548, channel
+1575498734324818000. The exception retains all bot permissions and profile checks.
+Startup villa_check lines for unconfigured members report access only and grant no opt-in.
 A channel cannot belong to both groups.
 
 | Group key | Reserved future destination | ID | Proposed phase within each 180 minutes |
@@ -47,6 +48,9 @@ Choose one approved emoji for each desired tone. Omit a tone to abstain.
 | amused | 😂 🤣 😏 😄 |
 | warm | ❤️ 🥰 🫶 😊 🤍 |
 | surprised | 👀 😮 😳 🤯 |
+| agreement | 👍 💯 🤝 |
+| encouragement | 💪 🍀 🙌 |
+| curious | 🤔 🧐 👂 |
 
 Check View Channel, Read Message History, Send Messages and Add Reactions.
 Startup logs include bot_identity only for available configured servers where the

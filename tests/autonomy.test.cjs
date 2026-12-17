@@ -61,6 +61,30 @@ test("Vincent's verified profile parses unchanged; synthetic 19-client startup c
   assert.equal(warn.mock.callCount(),2);
 });
 
+test("Villa exception keeps exact scope, permissions, private vetoes and optional tones",async ()=>{
+  const server="1543388507756691548";
+  const emoji={...profile.emoji,agreement:"🤝",encouragement:"🍀",curious:"🧐"};
+  async function attempt(text,change={},expected=[],serverId=server,channelId=channel,extra={}){
+    const settings={...env,...extra,AUTONOMY_KINS:JSON.stringify({[bot]:{...profile,emoji,guild:serverId,channels:[channelId]}})};
+    const m=message({guildId:serverId,channelId,content:"<@"+bot+"> "+text,
+      channel:{...message().channel,id:channelId,guildId:serverId,permissionsFor:t=>({has:()=>t===bot}),...change}});
+    await engine(allow,settings).consider(m);
+    assert.deepEqual(m.sent,expected);
+  }
+  for(const [text,reaction] of [["thanks","😊"],["I agree","🤝"],["good luck","🍀"],["tell me more","🧐"]]){
+    await attempt(text,{},[reaction]);
+  }
+  await attempt("ordinary weather");
+  await attempt("good luck at the hospital");
+  await attempt("thanks",{},[],guild);
+  await attempt("thanks",{},[],server,other);
+  await attempt("thanks",{},[],server,channel,{MEMORY_CONTEXTS:JSON.stringify([{channelId:channel,visibility:"private"}])});
+  for(const change of [{name:"confessional"},{name:"production"},{type:ChannelType.PrivateThread},
+    {permissionsFor:()=>({has:b=>b!==P.AddReactions})},{permissionsFor:()=>({has:b=>b!==P.ViewChannel})}]){
+    await attempt("thanks",change);
+  }
+});
+
 test("startup only inventories verified members of configured servers", t=>{
   const info=t.mock.method(console,"info",()=>{});
   const warn=t.mock.method(console,"warn",()=>{});
