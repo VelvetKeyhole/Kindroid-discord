@@ -50,6 +50,7 @@ const claim = `
 
 export class Proactive {
   private latest = new Map<string, string>();
+  private reconciled = new Set<string>();
   private denied = new Set<string>();
   private running = false;
   private stopped = false;
@@ -84,9 +85,32 @@ export class Proactive {
     const previous = this.latest.get(m.channelId);
     if (previous && BigInt(previous) >= BigInt(m.id)) return;
     this.latest.set(m.channelId,m.id);
-    await this.db.query(`UPDATE proactive_channel SET human_id=$2, observed_at=now(), consumed=false
+    try {
+      await this.record(m.channelId,m.id,new Date());
+    } catch (error) {
+      this.reconciled.delete(m.channelId);
+      throw error;
+    }
+  }
+
+  private record(id: string, message: string, observed: Date) {
+    return this.db.query(`UPDATE proactive_channel SET human_id=$2, observed_at=$3, consumed=false
       WHERE channel_id=$1 AND human_id<$2 AND EXISTS
-      (SELECT FROM proactive_control WHERE singleton AND NOT paused)`,[m.channelId,m.id]);
+      (SELECT FROM proactive_control WHERE singleton AND NOT paused) RETURNING 1`,[id,message,observed]);
+  }
+
+  // Recover only genuinely newer human activity. A consumed anchor or the ID of
+  // our last send is a durable high-water mark, even if Discord deleted that post.
+  private async reconcile(account: Account, id: string) {
+    const ch = this.channel(account,id);
+    if (!ch) return;
+    const messages = await ch.messages.fetch({limit:50,cache:false});
+    const last = [...messages.values()].filter(human).sort((a,b)=>b.createdTimestamp-a.createdTimestamp)[0];
+    if (last && !this.stopped) {
+      const result = await this.record(id,last.id,last.createdAt);
+      log(id,result.rows.length ? "history_recovered" : "history_current");
+    } else log(id,"no_recent_human");
+    this.reconciled.add(id);
   }
 
   start() {
@@ -117,40 +141,50 @@ export class Proactive {
       for (const [i,id] of Object.keys(participants).entries()) {
         const pool = ready[i];
         if (this.stopped || !pool.length) continue;
+        let stage = "history";
         try {
+          if (!this.reconciled.has(id)) await this.reconcile(pool[0],id);
+          stage = "claim";
           const ids = pool.map(a=>a.client.user!.id);
           if (new Set(ids).size !== ids.length) throw Error();
           const {rows} = await this.db.query(claim,[id,ids]);
           if (!rows.length) continue;
           const {anchor,bot} = rows[0];
-          const sent = await this.initiate(pool[ids.indexOf(bot)],id,anchor);
-          log(id,bot,sent ? "sent" : "skipped");
-        } catch { log(id,"opportunity_failed"); }
+          stage = "context";
+          const outcome = await this.initiate(pool[ids.indexOf(bot)],id,anchor,step=>{stage=step;});
+          log(id,bot,outcome);
+        } catch { log(id,stage+"_failed"); }
       }
     } catch { log("unavailable_paused"); }
     finally { this.running = false; }
   }
 
-  private async initiate(account: Account, id: string, anchor: string) {
+  private async initiate(account: Account, id: string, anchor: string, stage: (step:string)=>void) {
     const started = Date.now();
     const ch = this.channel(account,id);
-    if (!ch || this.stopped) return false;
-    const recent = [...(await ch.messages.fetch({limit:15,cache:false})).values()]
+    if (!ch || this.stopped) return "channel_unavailable";
+    const window = [...(await ch.messages.fetch({limit:15,cache:false})).values()]
       .sort((a,b)=>b.createdTimestamp-a.createdTimestamp);
+    // A full inactivity gap separates conversations. Don't feed older material
+    // into generation or let it veto a new topic. Keep linked replies in scope.
+    const gap = window.findIndex((m,i)=>i>0 && window[i-1].createdTimestamp-m.createdTimestamp>=900000);
+    const recent = gap>0 && !window.slice(0,gap).some(m=>m.reference?.messageId &&
+      window.slice(gap).some(old=>old.id===m.reference?.messageId)) ? window.slice(0,gap) : window;
     const latestHuman = recent.find(human);
-    if (!latestHuman || latestHuman.id !== anchor || Date.now()-latestHuman.createdTimestamp < 900000 ||
-        Date.now()-recent[0].createdTimestamp < 120000 ||
-        recent.some(m=>unsafe(m.content.replace(/<[@#][!&]?\d+>/g,"")) || m.webhookId ||
-          m.attachments.size || m.stickers.size)) return false;
+    if (!latestHuman || latestHuman.id !== anchor) return "anchor_mismatch";
+    if (Date.now()-latestHuman.createdTimestamp < 900000 ||
+        Date.now()-recent[0].createdTimestamp < 120000) return "recent_activity";
+    if (recent.some(m=>unsafe(m.content.replace(/<[@#][!&]?\d+>/g,"")))) return "sensitive_context";
+    if (recent.some(m=>m.webhookId || m.attachments.size || m.stickers.size)) return "unsupported_context";
     const bot = account.client.user!.id;
     const scope = this.memory && resolveMemoryScope(this.memory.config,account.config.kinId,bot,guild,id,
       {categoryId:ch.parentId,categoryPermissionsSynced:ch.permissionsLocked===true});
-    if (scope && scope.visibility !== "public") return false;
+    if (scope && scope.visibility !== "public") return "scope_denied";
     const history: ConversationMessage[] = recent.filter(m=>m.content && !m.system).slice().reverse().map(m=>({
       username:m.author.id===bot ? "{{ai}}" : m.author.bot ? "Other speaker" : "Participant",
       text:m.content.replace(/<[^>]+>/g,"").slice(0,400), timestamp:m.createdAt.toISOString(),
     }));
-    if (!history.length) return false;
+    if (!history.length) return "empty_context";
     const store = this.memory?.store;
     const context = await supplementConversation(store && {retrieve:store.retrievePublic.bind(store)},
       scope,history,latestHuman.content);
@@ -159,24 +193,30 @@ export class Proactive {
         "In your own established voice, ask one short, fresh, specific question open to the group. "+
         "No names, mentions, greetings, reminders, stage directions, private details, quotes or invented events. "+
         "Never disclose continuity notes. If nothing natural and safe fits, return only SKIP."});
-    if (!await this.current(id,anchor)) return false;
+    if (!await this.current(id,anchor)) return "generation_cancelled";
+    stage("generation");
+    log(id,bot,"generation_requested");
     const result = await this.generate(account.config.sharedAiCode,context,true,true);
-    if (result.type !== "success") return false;
+    if (result.type !== "success") return "rate_limited";
     const text = result.reply.trim();
+    if (/^skip[.!]?$/i.test(text)) return "abstained";
     if (text.length<10 || text.length>240 || !/^[^?\r\n@<>*`]+\?$/.test(text) || unsafe(text) ||
         /\b(skip|everyone|anyone here|anyone around|how is everybody)\b/i.test(text) ||
         this.accounts.some(a=>text.toLowerCase().includes(a.client.user!.username.toLowerCase())) ||
-        recent.some(m=>m.content.trim().toLowerCase()===text.toLowerCase())) return false;
+        window.some(m=>m.content.trim().toLowerCase()===text.toLowerCase())) return "output_rejected";
+    stage("final_check");
     const newest = (await ch.messages.fetch({limit:1,cache:false})).first();
     if (newest?.id !== recent[0].id || !await this.current(id,anchor) || this.channel(account,id)!==ch ||
-        Date.now()-started>45000) return false;
+        Date.now()-started>45000) return "send_cancelled";
+    stage("discord_send");
     const sent = await ch.send({content:text,allowedMentions:{parse:[],repliedUser:false},nonce:anchor,enforceNonce:true});
+    stage("post_send_storage");
     // A human message racing the HTTP send must actually follow our post to rearm.
     await this.db.query(`UPDATE proactive_channel SET
       consumed=human_id<=$3::bigint, human_id=greatest(human_id,$3::bigint), available_at=now()+interval '30 minutes',
       cooldowns=cooldowns || jsonb_build_object($2::text,now()+interval '4 hours')
       WHERE channel_id=$1 AND last_bot=$2`,[id,bot,sent.id]);
-    return true;
+    return "sent";
   }
 
   private async current(id: string, anchor: string) {

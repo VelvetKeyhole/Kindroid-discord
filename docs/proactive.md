@@ -15,7 +15,10 @@ dispatch when checked. A request already sent to Discord cannot be withdrawn.
 If starting fresh after a long pause, discard pending opportunities first with
 `UPDATE public.proactive_channel SET consumed=true;` while paused.
 
-Only qualifying human messages observed while enabled arm the timer. The scheduler
+On first readiness per channel, the scheduler checks the latest 50 messages for a
+newer human message and uses its original Discord timestamp. It never reopens a
+consumed message. A gap of at least 15 minutes separates older context unless
+the newer conversation replies to that older material. The scheduler
 checks recent Discord history before inference and again before sending. An opportunity
 is consumed before the single generation attempt, including abstentions and failures.
 It requires new human activity and another 15 minutes of silence to rearm. Successful

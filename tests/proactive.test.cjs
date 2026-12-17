@@ -25,9 +25,10 @@ test("private offline scheduler, persisted controls, generation, races and coold
   await db.exec(readFileSync("migrations/proactive.sql","utf8"));
   const bot=participants[villa][0], sent=[], calls=[], reads=[];
   let allowed=true, during=async()=>{}, answer="What would you grow on a sunny windowsill?";
+  let older=[];
   const channel={id:villa,guildId:guild,type:ChannelType.GuildText,name:"villa",
     guild:{available:true,members:{me:{id:bot}},roles:{everyone:{}}},
-    permissionsFor:()=>({has:()=>allowed}),messages:{fetch:async()=>new Collection([[msg.id,msg]])},
+    permissionsFor:()=>({has:()=>allowed}),messages:{fetch:async()=>new Collection([msg,...older].map(m=>[m.id,m]))},
     send:async data=>{sent.push(data);return {id:String(Number(msg.id)+1)}}};
   const client={user:{id:bot,username:"Vincent"},isReady:()=>true,channels:{cache:new Map([[villa,channel]])}};
   const config={kinId:"kin",sharedAiCode:"fixture"};
@@ -58,20 +59,21 @@ test("private offline scheduler, persisted controls, generation, races and coold
     await age();
   };
   await manager.observe(msg);
+  await manager.tick();
+  assert.equal(calls.length,0);
   await db.exec("UPDATE proactive_control SET paused=false");
   for(const change of [{author:{bot:true}},{webhookId:"x"},{channelId:sips},{guildId:null},{system:true}]){
     await manager.observe({...msg,id:"999",...change});
   }
-  await age();await manager.tick();
-  assert.equal(calls.length,0);
-  msg.id="110";
-  await manager.observe(msg);await manager.tick();
-  assert.equal(calls.length,0);
-  await age();allowed=false;await manager.tick();
+  allowed=false;await manager.tick();
   assert.equal(calls.length,0);
   allowed=true;
+  // Quiet before startup. Previous conversation contained a sensitive attachment.
+  older=[{...msg,id:"90",content:"I'm grieving",attachments:new Map([["a",{}]]),
+    createdTimestamp:msg.createdTimestamp-1200000,createdAt:new Date(msg.createdTimestamp-1200000)}];
   await Promise.all([manager.tick(),make().tick()]);
   assert.equal(calls.length,1);
+  assert.doesNotMatch(JSON.stringify(calls[0]),/grieving/);
   assert.equal(calls[0][0],"fixture");
   assert.equal(reads[0],bot);
   assert.match(JSON.stringify(calls[0]),/public-fixture/);
@@ -87,11 +89,18 @@ test("private offline scheduler, persisted controls, generation, races and coold
   await db.exec("UPDATE proactive_channel SET available_at=now()-interval '1 minute',cooldowns='{}'");
   await make().tick();
   assert.equal(calls.length,1);
+  msg={...msg,id:"110"};
+  await manager.observe(msg);await manager.tick();
+  assert.equal(calls.length,1);
+  older[0].createdTimestamp=msg.createdTimestamp-30000;
+  await age();await manager.tick();
+  assert.equal(calls.length,1);
+  older=[];
   await reset();
   await db.exec("UPDATE proactive_channel SET available_at=now()+interval '30 minutes'");
   await manager.tick();
   await db.query("UPDATE proactive_channel SET available_at=now(),cooldowns=jsonb_build_object($1::text,now()+interval '4 hours')",[bot]);
-  await manager.tick();
+  await make().tick();
   assert.equal(calls.length,1);
   await reset();msg.content="I'm grieving";await manager.tick();
   assert.equal(calls.length,1);
