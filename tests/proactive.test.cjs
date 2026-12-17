@@ -41,6 +41,20 @@ test("proactive transport preserves dialogue and suppresses bot echoes and menti
 
 test("private offline scheduler, persisted controls, generation, races and cooldowns", async t=>{
   const db=new PGlite();
+  // PGlite uses one session, so model distinct pool sessions sharing a lock.
+  const locks=new Set();
+  db.connect=async()=>({
+    query:async(sql,args)=>{
+      if(sql.includes("pg_try_advisory_lock")){
+        const acquired=!locks.has(args[0]);
+        if(acquired) locks.add(args[0]);
+        return {rows:[{acquired}]};
+      }
+      if(sql.includes("pg_advisory_unlock")) return locks.delete(args[0]);
+      return db.query(sql,args);
+    },
+    release:()=>{}
+  });
   t.after(()=>db.close());
   await db.exec(readFileSync("migrations/proactive.sql","utf8"));
   const bot=participants[villa][0], sent=[], calls=[];
@@ -163,8 +177,7 @@ test("private offline scheduler, persisted controls, generation, races and coold
   assert.equal(new Set(parts.map(p=>p.nonce)).size,3);
   assert.ok(parts.every(p=>p.content.length<=2000 && p.enforceNonce && p.allowedMentions.parse.length===0));
 
-  // Same quiet window, including a legacy bot watermark. Three independent
-  // initiations can succeed without replies, then every Kin is cooling down.
+  // Independent schedulers sharing the same quiet window and bot watermark.
   await reset();
   await db.exec("UPDATE proactive_channel SET consumed=true,human_id=human_id+1");
   // Human message deleted, only a recent bot post remains in Discord.
@@ -174,9 +187,17 @@ test("private offline scheduler, persisted controls, generation, races and coold
     return {config,client:{...client,user:{id},channels:{cache:new Map([[villa,ch]])}}};
   });
   const start=sent.length;
-  for(let i=0;i<4;i++){
-    await new Proactive(db,accounts,undefined,async()=>({type:"success",reply:"Hello!"}),{}).tick();
-  }
+  const worker=()=>new Proactive(db,accounts,undefined,async()=>({type:"success",reply:"Hello!"}),{});
+  await Promise.all(Array.from({length:4},()=>worker().tick()));
+  assert.equal(sent.length-start,1);
+  await worker().tick();
+  await worker().tick();
+  assert.equal(sent.length-start,2);
+  assert.equal(locks.size,0);
+  // Age only the two send times by one poll. No human reply needed.
+  await db.exec(`UPDATE proactive_channel SET cooldowns=(SELECT jsonb_object_agg(key,value::timestamptz-interval '31 seconds')
+    FROM jsonb_each_text(cooldowns)) WHERE channel_id='${villa}'`);
+  await worker().tick();
   assert.equal(sent.length-start,3);
   assert.equal(new Set(sent.slice(start).map(p=>p.nonce)).size,3);
 });

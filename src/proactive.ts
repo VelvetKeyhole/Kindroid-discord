@@ -13,6 +13,7 @@ const villa = groups.island.futureChannel;
 const sips = groups.deepspace.futureChannel;
 const idleMinutes = 7;
 const kinCooldownMinutes = 60;
+const pollSeconds = 30;
 export const participants: Record<string, string[]> = {
   [villa]: [
     "1549286701933789214", "1566677727313006654", "1565179790552604762", // Vincent, Carl, Danté
@@ -37,6 +38,10 @@ const claim = `
   WITH due AS (
     SELECT * FROM proactive_channel WHERE channel_id=$1
       AND observed_at <= now()-interval '${idleMinutes} minutes' AND available_at <= now()
+      -- Successful cooldowns end exactly one Kin cooldown after delivery.
+      AND (SELECT count(*) FROM jsonb_each_text(cooldowns)
+           WHERE value::timestamptz > now()+interval '${kinCooldownMinutes} minutes'
+                                      -interval '${pollSeconds} seconds') < 2
       AND EXISTS (SELECT FROM proactive_control WHERE singleton AND NOT paused)
     FOR UPDATE SKIP LOCKED
   ), winner AS (
@@ -116,7 +121,7 @@ export class Proactive {
     const clients = this.accounts.filter(a => Object.values(participants).some(ids =>
       ids.includes(a.client.user!.id))).map(a=>a.client);
     for (const c of clients) c.on("messageCreate",receive);
-    const timer = setInterval(()=>void this.tick(), 30_000);
+    const timer = setInterval(()=>void this.tick(), pollSeconds*1000);
     timer.unref();
     void this.tick();
     return () => {
@@ -145,12 +150,27 @@ export class Proactive {
           stage = "claim";
           const ids = pool.map(a=>a.client.user!.id);
           if (new Set(ids).size !== ids.length) throw Error();
-          const {rows} = await this.db.query(claim,[id,ids]);
-          if (!rows.length) continue;
-          const {anchor,bot} = rows[0];
-          stage = "context";
-          const outcome = await this.initiate(pool[ids.indexOf(bot)],id,anchor,step=>{stage=step;});
-          log(id,bot,outcome);
+          // Hold a channel-specific session lock across inference and all parts,
+          // even if the short dispatch reservation expires. No open transaction.
+          const session = await this.db.connect!();
+          let discard = true;
+          try {
+            const lock = await session.query("SELECT pg_try_advisory_lock($1::bigint) AS acquired",[id]);
+            if (!lock.rows[0].acquired) { discard=false; continue; }
+            try {
+              const {rows} = await session.query(claim,[id,ids]);
+              if (!rows.length) continue;
+              const {anchor,bot} = rows[0];
+              stage = "context";
+              const outcome = await this.initiate(pool[ids.indexOf(bot)],id,anchor,step=>{stage=step;});
+              log(id,bot,outcome);
+            } finally {
+              await session.query("SELECT pg_advisory_unlock($1::bigint)",[id]);
+              discard=false;
+            }
+          } finally {
+            (session.release as (destroy:boolean)=>void)(discard);
+          }
         } catch { log(id,stage+"_failed"); }
       }
     } catch { log("unavailable_paused"); }

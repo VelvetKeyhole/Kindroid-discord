@@ -16,7 +16,9 @@ dispatch when checked. A request already sent to Discord cannot be withdrawn.
 On first readiness per channel, the scheduler checks the latest 50 messages for a
 newer human message and uses its original Discord timestamp. After seven minutes
 of human inactivity each poll can select one eligible Kin per channel, even
-without a reply. The scheduler checks for human activity again before sending.
+without a reply. A PostgreSQL session lock serializes each channel through
+delivery. At most two Kins can initiate per rolling 30-second polling interval
+across workers. The scheduler checks for human activity again before sending.
 The one-minute in-flight reservation releases immediately on success. Only
 the sending Kin enters a 60-minute cooldown. Uncertain sends reserve one
 additional minute. A bot must belong to only one channel roster.
