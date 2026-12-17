@@ -194,13 +194,8 @@ export class ActivityManager {
   }
 }
 
-// Temporary Production pilot. Keep the complete reviewed library intact.
-export function pilotProfiles(): Profile[] {
-  return [{
-    ...vincent,
-    library: vincent.library.filter(a => a.id === "VIN-12" &&
-      a.type === "Custom" && a.text === "Cleaning up the kitchen"),
-  }];
+export function activityProfiles(): Profile[] {
+  return [vincent];
 }
 
 export function startActivities(clients: Client[]) {
@@ -208,7 +203,7 @@ export function startActivities(clients: Client[]) {
   let manager: ActivityManager | undefined;
   try {
     const config = settings(process.env);
-    const profiles = pilotProfiles();
+    const profiles = activityProfiles();
     if (config.enabled && !config.paused && !config.dryRun && profiles.some(p => p.enabled && !p.dryRun)
         && process.env.DATABASE_URL) {
       pool = new Pool({connectionString: process.env.DATABASE_URL, max: 1,

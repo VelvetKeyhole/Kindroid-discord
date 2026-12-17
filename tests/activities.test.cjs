@@ -4,7 +4,7 @@ const { readFileSync } = require("node:fs");
 const { Client, ClientUser, ActivityType } = require("discord.js");
 const { PGlite } = require("@electric-sql/pglite");
 const { vincent, eligible, selectActivity, formatActivity } = require("../dist/activities/library");
-const { ActivityManager, settings, pilotProfiles } = require("../dist/activities/manager");
+const { ActivityManager, settings, activityProfiles } = require("../dist/activities/manager");
 const { ActivityStore } = require("../dist/activities/store");
 
 const minute = 60000, start = Date.UTC(2026, 11, 16, 18);
@@ -46,42 +46,141 @@ test("approved library serializes through real discord.js with no network or dup
   assert.throws(()=>formatActivity({...vincent.library[0],type:"Watching"}));
 });
 
-test("pilot permits only Vincent and exact VIN-12 across 19 clients and blocks repeats",async t=>{
+test("only Vincent receives the complete approved profile across 19 clients",async t=>{
   const events=logs(t);
-  const profiles=pilotProfiles();
+  const profiles=activityProfiles();
   assert.deepEqual(profiles.map(p=>p.bot),["1549286701933789214"]);
-  const [pilot]=profiles;
-  assert.equal(pilot.dryRun,false);
-  assert.deepEqual(pilot.library.map(a=>a.id),["VIN-12"]);
-  assert.equal(vincent.library.length,21);
-  for(let h=0;h<24;h++) assert.deepEqual(eligible(pilot,h).map(a=>a.id),["VIN-12"]);
+  assert.equal(profiles[0],vincent);
+  assert.equal(vincent.dryRun,false);
+  assert.deepEqual(vincent.library.map(a=>a.id),
+    Array.from({length:21},(_,i)=>"VIN-"+String(i+1).padStart(2,"0")));
+  for(let h=0;h<24;h++) {
+    const options=eligible(vincent,h);
+    assert.ok(!options.some(a=>a.id==="VIN-05"));
+    const expected=15 + (h>=7 && h<20 ? 3 : 0) + (h>=17 ? 1 : 0);
+    assert.equal(options.length,expected);
+  }
   const c=client();
   const others=Array.from({length:18},(_,i)=>client({bot:String(2000000000000000000n+BigInt(i))}));
   const manager=new ActivityManager(live,profiles,[...others,c],store(),()=>0,start);
   await manager.tick(start+6*minute);
   await manager.tick(start+367*minute);
-  assert.deepEqual(c.updates,[[{type:ActivityType.Custom,name:"Custom Status",state:"Cleaning up the kitchen"}]]);
+  await manager.tick(start+368*minute);
+  assert.deepEqual(events("submitted").map(args=>args[3]),["VIN-01","VIN-02"]);
   assert.ok(others.every(other=>other.updates.length===0));
   assert.equal(events("client_matched").length,1);
-  assert.equal(events("repeat_or_tone_blocked").length,1);
 });
 
-test("pilot global preview and database pause each prevent reservations and presence",async t=>{
+test("full library global preview and database pause each prevent reservations and presence",async t=>{
   const events=logs(t), c=client();
   const pg=new PGlite();
   t.after(()=>pg.close());
   await pg.exec(readFileSync("migrations/activities.sql","utf8"));
   const db=new ActivityStore(pg);
   assert.equal(await db.mode(),"pause");
-  await new ActivityManager(live,pilotProfiles(),[c],db,()=>0,start).tick(start+31*minute);
+  await new ActivityManager(live,activityProfiles(),[c],db,()=>0,start).tick(start+31*minute);
   assert.equal(events("pause").length,1);
   assert.equal(await db.read(vincent.bot),undefined);
   const mockStore=store();
   const reserve=t.mock.method(mockStore,"reserve");
-  await new ActivityManager(config,pilotProfiles(),[c],mockStore,()=>0,start).tick(start+31*minute);
+  await new ActivityManager(config,activityProfiles(),[c],mockStore,()=>0,start).tick(start+31*minute);
   assert.equal(reserve.mock.callCount(),0);
-  assert.equal(events("would_set")[0][3],"VIN-12");
+  assert.equal(events("would_set")[0][3],"VIN-01");
   assert.equal(c.updates.length,0);
+});
+
+// Seed only an isolated in-memory database with the state left by the pilot.
+async function transition(t, due) {
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  await pg.exec(readFileSync("migrations/activities.sql", "utf8"));
+  await pg.query("INSERT INTO activity_rotation VALUES ($1, ARRAY['VIN-12'], $2)", [vincent.bot, due]);
+  const db = new ActivityStore(pg);
+  const mode = value => pg.query("UPDATE activity_control SET mode=$1 WHERE singleton", [value]);
+  return {db, mode};
+}
+
+test("paused deployment preserves VIN-12 and a future deadline; first due draw cannot repeat it", async t => {
+  const events = logs(t), c = client();
+  const due = start + 60 * minute;
+  const {db, mode} = await transition(t, due);
+  // Choose the midpoint of VIN-12's weighted range so ignoring history would fail this test.
+  const options = eligible(vincent, 19);
+  const index = options.findIndex(a => a.id === "VIN-12");
+  const weight = list => list.reduce((sum, a) => sum + a.weight, 0);
+  const draw = () => (weight(options.slice(0, index)) + options[index].weight / 2) / weight(options);
+  assert.equal(selectActivity(vincent, options, [], draw).id, "VIN-12");
+  const manager = new ActivityManager(live, activityProfiles(), [c], db, draw, start);
+  await manager.tick(start + 31 * minute);
+  assert.equal(events("pause").length, 1);
+  await mode("rotate");
+  await manager.tick(due - 1);
+  assert.deepEqual(await db.read(vincent.bot), {history:["VIN-12"], due});
+  assert.equal(c.updates.length, 0);
+  await manager.tick(due);
+  const saved = await db.read(vincent.bot);
+  assert.equal(c.updates.length, 1);
+  assert.notEqual(saved.history[0], "VIN-12");
+  assert.deepEqual(saved.history, [events("submitted")[0][3], "VIN-12"]);
+  assert.ok(saved.due >= due + 180 * minute && saved.due <= due + 360 * minute);
+});
+
+test("expired persisted deadline still respects startup delay when resumed early", async t => {
+  logs(t);
+  const {db, mode} = await transition(t, start - minute);
+  const c = client();
+  const manager = new ActivityManager(live, activityProfiles(), [c], db, () => 0, start);
+  await manager.tick(start);
+  await mode("rotate");
+  await manager.tick(start + 5 * minute - 1);
+  assert.equal(c.updates.length, 0);
+  await manager.tick(start + 5 * minute);
+  assert.equal(c.updates.length, 1);
+});
+
+test("a long pause skips missed rotations and competing managers reserve only once", async t => {
+  const events = logs(t);
+  const {db, mode} = await transition(t, start - minute);
+  const clients = [client(), client()];
+  const managers = clients.map(c => new ActivityManager(live, activityProfiles(), [c], db, () => 0, start));
+  const now = start + 48 * 60 * minute;
+  const tick = time => Promise.all(managers.map(manager => manager.tick(time)));
+  await tick(now - minute);
+  assert.deepEqual(await db.read(vincent.bot), {history:["VIN-12"], due:start-minute});
+  await mode("rotate");
+  // Both workers must see the same overdue row before either attempts the atomic upsert.
+  const read = db.read.bind(db);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let readers = 0;
+  t.mock.method(db, "read", async bot => {
+    const snapshot = await read(bot);
+    if (++readers === 2) release();
+    await gate;
+    return snapshot;
+  });
+  await tick(now);
+  await tick(now + minute);
+  assert.equal(events("reservation_denied").length, 1);
+  assert.equal(events("submitted").length, 1);
+  assert.equal(clients.flatMap(c => c.updates).length, 1);
+  assert.deepEqual(await read(vincent.bot), {history:["VIN-01","VIN-12"], due:now+180*minute});
+});
+
+test("after restart, matching VIN-12 history alone never authorizes overwriting or clearing a presence", async t => {
+  const events = logs(t), c = client();
+  const {db, mode} = await transition(t, start);
+  const existing = formatActivity(vincent.library.find(a => a.id === "VIN-12"));
+  c.user.presence.activities = [existing];
+  const manager = new ActivityManager(live, activityProfiles(), [c], db, () => 0, start);
+  await mode("rotate");
+  await manager.tick(start + 6 * minute);
+  assert.equal(events("external_activity_preserved").length, 1);
+  await mode("clear");
+  await manager.tick(start + 7 * minute);
+  assert.deepEqual(c.updates, []);
+  assert.deepEqual(c.user.presence.activities, [existing]);
+  assert.deepEqual(await db.read(vincent.bot), {history:["VIN-12"], due:start});
 });
 
 test("villa capabilities and local hours restrict approved IDs", () => {
@@ -109,21 +208,46 @@ test("weighted selection, history, no consecutive sarcasm, profanity spacing and
   assert.equal(selectActivity(vincent,[],[]),undefined);
 });
 
-test("30 simulated days keep ordinary activities in the majority across changing local hours",()=>{
-  let seed=21, now=start, history=[], total=0, ordinary=0, profane=0;
+test("90 simulated days preserve tone, intervals and history across restarts, pauses and outages",async t=>{
+  logs(t);
+  let seed=21, total=0, ordinary=0, profane=0;
   const random=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/2**32);
-  while(now<start+30*1440*minute){
-    const pool=eligible(vincent,new Date(now).getUTCHours());
-    const a=selectActivity(vincent,pool,history,random);
+  let saved={history:["VIN-12"],due:start}, mode="pause", manager, c;
+  const db={
+    mode:async()=>mode,
+    read:async()=>saved,
+    reserve:async(bot,next)=>{saved=next;return true;}
+  };
+  const day=1440*minute;
+  for(let elapsed=0;elapsed<90*day;elapsed+=15*minute){
+    const now=start+elapsed;
+    if(elapsed%(7*day)===0){
+      manager?.stop();
+      c=client();
+      manager=new ActivityManager(live,activityProfiles(),[c],db,random,now);
+    }
+    mode=elapsed%(11*day)<6*60*minute ? "pause" : "rotate";
+    c.ready=elapsed%(5*day)>=90*minute;
+    const before=saved;
+    await manager.tick(now);
+    if(saved===before) continue;
+    assert.equal(mode,"rotate");
+    assert.ok(c.ready && now>=before.due);
+    assert.ok(saved.due-now>=180*minute && saved.due-now<=360*minute);
+    const a=eligible(vincent,new Date(now).getUTCHours()).find(a=>a.id===saved.history[0]);
     assert.ok(a);
-    assert.notEqual(a.id,history[0]);
+    assert.deepEqual(c.updates.at(-1),[formatActivity(a)]);
+    assert.deepEqual(saved.history,[a.id,...before.history].slice(0,5));
+    assert.notEqual(a.id,before.history[0]);
     assert.notEqual(a.id,"VIN-05");
+    const previous=before.history.map(id=>vincent.library.find(item=>item.id===id));
+    if(a.tone!=="ordinary") assert.equal(previous[0].tone,"ordinary");
+    if(a.tone==="profane") assert.ok(previous.every(item=>item.tone!=="profane"));
     if(a.tone==="ordinary") ordinary++;
     if(a.tone==="profane") profane++;
     total++;
-    history=[a.id,...history].slice(0,5);
-    now+=(180+Math.floor(random()*181))*minute;
   }
+  assert.ok(total>350);
   assert.ok(ordinary/total>0.55);
   assert.ok(profane/total<0.1);
 });
