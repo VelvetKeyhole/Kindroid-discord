@@ -26,7 +26,7 @@ test("private Vincent command binds revision 3 and returns only the generated at
   assert.equal(fake.mock.callCount(),0);
   await handleSelfie(i,pool,key,admins);
   assert.deepEqual(fake.mock.calls[0].arguments[3],{bot:id,revision:3,requestId:i.id,
-    kind:"explicit",scene:"kitchen",expression:"neutral",perspective:"selfie",details:undefined});
+    kind:"explicit",perspective:"selfie",details:undefined});
   assert.ok(released);
   assert.deepEqual(reply.files,[file]);
   pool.query=async()=>({rows:[{bot_id:id,created_at:new Date(),reserved_cents:25,reserve_cents:25,status:"complete"}]});
@@ -45,18 +45,25 @@ test("private Vincent command binds revision 3 and returns only the generated at
   assert.equal(fake.mock.calls[1].arguments[3].bot,adrian);
 });
 
-test("camera choices preserve scene, expression and appearance",()=>{
+test("only perspective and verbatim free text are optional; no preset scene or expression",()=>{
   const {photoPrompt}=require("../dist/selfies/generation");
   const {selfieCommand}=require("../dist/selfies/discord");
-  const choices=selfieCommand.toJSON().options.find(o=>o.name==="perspective").choices;
+  const options=selfieCommand.toJSON().options;
+  assert.deepEqual(options.map(o=>o.name),["perspective","details"]);
+  assert.ok(options.every(o=>o.type===3 && !o.required));
+  assert.equal(options[1].choices,undefined);
+  const choices=options[0].choices;
   assert.deepEqual(choices.map(c=>c.value),["selfie","mirror","candid","third_person"]);
-  const req={scene:"beach",expression:"playful",details:"at sunset"};
+  const req={details:"On a rainy rooftop, laughing.\nBlue jacket — city lights."};
   const profile={appearance:"fixture",features:"sample"};
-  assert.match(photoPrompt(req,profile),/front-facing phone selfie/);
+  const fallback=photoPrompt({},profile);
+  assert.match(fallback,/front-facing phone selfie/);
+  assert.doesNotMatch(fallback,/kitchen|indoors|calm expression/i);
   for(const [perspective,pattern] of Object.entries({selfie:/arm's length/,mirror:/reflection/,candid:/unposed/,third_person:/external-camera/})){
     const prompt=photoPrompt({...req,perspective},profile);
     assert.match(prompt,pattern);
-    assert.match(prompt,/beach.*playful grin.*at sunset.*hairstyle, tattoos.*fixture sample/s);
+    assert.match(prompt,/hairstyle, tattoos.*fixture.*sample/s);
+    assert.ok(prompt.endsWith(req.details));
     if(["candid","third_person"].includes(perspective))assert.doesNotMatch(prompt,/selfie|mirror|phone/i);
   }
 });
@@ -104,7 +111,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await assert.rejects(admin(actor,randomBytes(32)).view(bot,"face",1));
   const retire={operation:"deactivate",bot,slot:"angle",expectedRevision:4};
   await assert.rejects(admin(actor,randomBytes(32)).change(retire));
-  const req={kind:"explicit",bot,revision:4,requestId:actor,scene:"indoors",expression:"neutral"};
+  const req={kind:"explicit",bot,revision:4,requestId:actor};
   const network=t.mock.method(global,"fetch",async()=>{throw Error("network forbidden");});
   await assert.rejects(reserve(db,req));
   // Only this disposable database is opened for accounting checks.

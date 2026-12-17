@@ -3,13 +3,6 @@ import {selfieRoster} from "./roster";
 import type {Database} from "../database";
 import {check,readReference,slots,transaction} from "./registry";
 
-const scenes={
-  indoors:"in a quiet indoor setting",
-  outdoors:"outside in daylight",
-  kitchen:"in a kitchen",
-  beach:"on a beach",
-};
-const expressions={smile:"a relaxed smile",neutral:"a calm expression",playful:"a playful grin"};
 export const perspectives={
   selfie:"A natural front-facing phone selfie taken at arm's length by the subject.",
   mirror:"A mirror photograph taken by the subject. Show the phone in the reflection without hiding the face.",
@@ -21,8 +14,6 @@ export interface SelfieRequest {
   bot:string;
   requestId:string;
   revision:number;
-  scene:keyof typeof scenes;
-  expression:keyof typeof expressions;
   perspective?:keyof typeof perspectives;
   details?:string;
 }
@@ -30,11 +21,10 @@ export interface SelfieRequest {
 export function photoPrompt(req:SelfieRequest,profile:{appearance:string;features:string}) {
   return [
     perspectives[req.perspective??"selfie"],
-    "Show this fictional adult "+scenes[req.scene]+" with "+expressions[req.expression]+".",
-    req.details ? "Scene details: "+req.details : "",
     "Prioritize image one for facial identity. Use image two for body proportions and image three for facial angles.",
-    "Preserve hairstyle, tattoos, skin tone and distinguishing features. Follow the scene details for clothing, pose and mood.",
-    "Appearance notes: "+profile.appearance+" "+profile.features,
+    "Preserve hairstyle, tattoos, skin tone and distinguishing features.",
+    profile.appearance,profile.features,
+    req.details || "Create a natural photograph that suits the person in the references.",
   ].filter(Boolean).join("\n");
 }
 
@@ -110,9 +100,7 @@ async function approved(db:Database,req:SelfieRequest) {
 export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:string,req:SelfieRequest) {
   check(selfieRoster.has(req.bot) && process.env.OPENAI_API_KEY,"Generation disabled");
   check(req.kind==="explicit" && req.bot===authenticatedBot && /^[1-9]\d{16,19}$/.test(req.requestId));
-  check(Object.prototype.hasOwnProperty.call(scenes,req.scene) &&
-    Object.prototype.hasOwnProperty.call(perspectives,req.perspective??"selfie") &&
-    Object.prototype.hasOwnProperty.call(expressions,req.expression));
+  check(Object.prototype.hasOwnProperty.call(perspectives,req.perspective??"selfie"));
   await reserve(db,req);
   const images:Buffer[]=[];
   let usage=accounting();

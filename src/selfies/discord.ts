@@ -13,13 +13,9 @@ const costCommand=new SlashCommandBuilder().setName("selfie-cost")
   .setDescription("View private pilot estimates and remaining reservations").setDefaultMemberPermissions(0);
 export const selfieCommand = new SlashCommandBuilder().setName("selfie")
   .setDescription("Request a private photo of this Kin").setDefaultMemberPermissions(0)
-  .addStringOption(o=>o.setName("scene").setDescription("Setting").addChoices(
-    ...["kitchen","beach","indoors","outdoors"].map(value=>({name:value,value}))))
-  .addStringOption(o=>o.setName("expression").setDescription("Expression").addChoices(
-    ...["neutral","smile","playful"].map(value=>({name:value,value}))))
   .addStringOption(o=>o.setName("perspective").setDescription("Camera perspective (default: selfie)").addChoices(
     ...Object.keys(perspectives).map(value=>({name:value,value}))))
-  .addStringOption(o=>o.setName("details").setDescription("Optional scene details sent to OpenAI"));
+  .addStringOption(o=>o.setName("details").setDescription("Describe the image in your own words (sent to OpenAI)"));
 
 export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key:Buffer,
   admins:ReadonlySet<string>) {
@@ -44,8 +40,6 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
       const {rows}=await db.query("SELECT revision FROM selfie_private.identities WHERE bot_id=$1",[bot]);
       file=await generateSelfie({query:db.query.bind(db)},key,bot,{
         kind:"explicit",bot,revision:rows[0]?.revision??0,requestId:i.id,
-        scene:(i.options.getString("scene")??(kin.name==="Vincent"?"kitchen":"indoors")) as SelfieRequest["scene"],
-        expression:(i.options.getString("expression")??"neutral") as SelfieRequest["expression"],
         perspective:(i.options.getString("perspective")??"selfie") as SelfieRequest["perspective"],
         details:i.options.getString("details")??undefined,
       });
@@ -100,6 +94,9 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
       : await guild.commands.create(definition);
     const verified=await guild.commands.fetch(command.id,{force:true});
     check(verified.applicationId===bot && verified.defaultMemberPermissions?.bitfield===0n);
+    check(verified.options.length===2 && verified.options.every(o=>o.type===3 && !o.required));
+    const details=verified.options.find(o=>o.name==="details");
+    check(details && !("choices" in details && details.choices?.length));
     const option=verified.options.find(o=>o.name==="perspective");
     check(option && "choices" in option && option.choices?.map(c=>c.value).join()===Object.keys(perspectives).join());
     let costId:string|undefined;
