@@ -46,10 +46,53 @@ test("approved library serializes through real discord.js with no network or dup
   assert.throws(()=>formatActivity({...vincent.library[0],type:"Watching"}));
 });
 
-test("only Vincent receives the complete approved profile across 19 clients",async t=>{
+test("all 19 activity profiles match authenticated IDs and rotate independently",async t=>{
+  const events=logs(t), profiles=activityProfiles();
+  const expected=new Map([
+    ["1549286701933789214","VIN"],
+    ["1544871543899684874","SYL"],
+    ["1544918688434495568","RAF"],
+    ["1544933840756277249","XAY"],
+    ["1545232971546628126","ZAY"],
+    ["1545618515250122822","CAL"],
+    ["1547423114466566154","VAL"],
+    ["1549465035066048722","KHA"],
+    ["1549569676244287598","ADR"],
+    ["1550315162291015781","ELI"],
+    ["1554503966916739112","NIK"],
+    ["1560261609274740777","RYU"],
+    ["1560264232443056158","KIT"],
+    ["1560265653758206022","ZAV"],
+    ["1560266628745142294","RFL"],
+    ["1565179790552604762","DAN"],
+    ["1566677727313006654","CAR"],
+    ["1580406409038929942","MAL"],
+    ["1581536122679328790","ISA"],
+  ]);
+  assert.equal(profiles.length,19);
+  assert.equal(new Set(profiles.flatMap(p=>p.library.map(a=>a.text))).size,291);
+  const clients=profiles.map(client).reverse();
+  // Keep both draws inside the same eligibility window, away from dinner expiry.
+  const noon=Date.UTC(2026,11,16,12);
+  const manager=new ActivityManager(live,profiles,clients,store(),()=>0,noon);
+  await manager.tick(noon+6*minute);
+  await manager.tick(noon+187*minute);
+  assert.equal(events("client_matched").length,19);
+  assert.equal(events("submitted").length,38);
+  for(const p of profiles){
+    assert.equal(p.library.length,p===vincent?21:15);
+    assert.ok(p.library.every(a=>a.id.startsWith(expected.get(p.bot)+"-")));
+    const c=clients.find(c=>c.user.id===p.bot);
+    const options=eligible(p,12);
+    assert.deepEqual(c.updates,options.slice(0,2).map(a=>[formatActivity(a)]));
+    assert.equal(expected.delete(p.bot),true);
+  }
+});
+
+test("Vincent keeps the complete approved profile and unknown clients remain inactive",async t=>{
   const events=logs(t);
   const profiles=activityProfiles();
-  assert.deepEqual(profiles.map(p=>p.bot),["1549286701933789214"]);
+  assert.equal(vincent.bot,"1549286701933789214");
   assert.equal(profiles[0],vincent);
   assert.equal(vincent.dryRun,false);
   assert.deepEqual(vincent.library.map(a=>a.id),

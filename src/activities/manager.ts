@@ -2,6 +2,7 @@ import type { Client } from "discord.js";
 import { Pool } from "pg";
 import { Activity, eligible, formatActivity, Profile, selectActivity, vincent } from "./library";
 import { ActivityStore, Mode, Rotation } from "./store";
+import { additionalProfiles } from "./profiles";
 
 const minute = 60_000;
 const log = (...fields: (string | number)[]) => console.info("[activities]", ...fields);
@@ -195,7 +196,7 @@ export class ActivityManager {
 }
 
 export function activityProfiles(): Profile[] {
-  return [vincent];
+  return [vincent, ...additionalProfiles];
 }
 
 export function startActivities(clients: Client[]) {
