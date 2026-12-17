@@ -1,4 +1,8 @@
-# Phase 1 reaction pilot
+# Phase 1 reactions
+
+See [the roster](reaction-roster.md) for verified approvals and outstanding assignments.
+Only [Vincent's profile](reactions-vincent.json) is confirmed. The 19-profile test uses
+synthetic IDs and grants no permissions. Do not install test data as AUTONOMY_KINS.
 
 No environment settings are required for existing installations. The feature stays off.
 Run `npm test` for a fully offline pilot with a mocked Discord login, mocked Kindroid inference
@@ -21,7 +25,11 @@ AUTONOMY_KINS={"BOT_USER_ID":{"group":"island","guild":"SERVER_ID","channels":["
 
 Use raw JSON for the last value. IDs must be strings. Missing flags default to disabled,
 paused or preview only. Restart to load environment changes. Invalid profiles disable all
-reactions. Remove a bot key to opt out. Channel IDs are exact, including threads.
+reactions. Remove a bot key to opt out. Explicitly approve each bot, guild and channel.
+Only ordinary guild text channels visible to @everyone are supported. Threads, restricted
+names and nonpublic channel/category mappings in MEMORY_CONTEXTS are vetoed.
+The public visibility check can also exclude role-gated villa channels. Check diagnostics
+before releasing. Visibility alone never opts a channel in.
 A channel cannot belong to both groups.
 
 | Group key | Reserved future destination | ID | Proposed phase within each 180 minutes |
@@ -40,20 +48,31 @@ Choose one approved emoji for each desired tone. Omit a tone to abstain.
 | warm | ❤️ 🥰 🫶 😊 🤍 |
 | surprised | 👀 😮 😳 🤯 |
 
-Check View Channel, Read Message History, Send Messages, Add Reactions and, for threads,
-Send Messages in Threads. Existing messaging checks still run first. No new intents.
+Check View Channel, Read Message History, Send Messages and Add Reactions.
+Startup logs include bot_identity only for available configured servers where the
+client's own member ID matches its authenticated ID. Missing evidence leaves membership
+unverified and cannot establish readiness. Logs also include client_matched,
+channel_ready or an issue per configured binding, and aggregate readiness counts.
+These are cache snapshots. Permissions are also checked at reaction time. No new intents.
 Preview logs `would_react` with bot ID and emoji. Preview can read reply references, but
 never adds reactions or writes to PostgreSQL. Its limits reset on restart.
 
 Only direct human mentions and same-channel replies qualify. An English cue matcher prefers
 the normal successful reply's tone, then the incoming text. It can miss sarcasm or abstain.
 A stable 20% sample per bot and message further reduces reactions. A silent reply can react
-without triggering inference. Name alone never qualifies. Multiple opted-in Kins decide independently.
+without triggering inference. Name alone never qualifies. The first two distinct eligible
+Kins to reserve a message may react. Duplicate deliveries and failed sends cannot open
+another slot. Preview shares slots within one process. Live workers share PostgreSQL.
 Optional work drops busy or stale opportunities. No changes to text reply retries or deduplication.
 
 ## Live safeguards for a later approved rollout
 
-Apply `migrations/autonomy.sql` separately to the configured PostgreSQL database.
+Apply the updated `migrations/autonomy.sql` separately to the configured PostgreSQL database.
+The live path requires autonomy_claim_reaction and autonomy_message_claims in addition to
+the original two tables. The invoker needs function execution, control read, cooldown and
+claim read/insert/update, and claim delete privileges. An older schema fails closed.
+Only message and bot IDs plus timestamps are retained for claims. Subsequent successful
+reservations remove claims older than ten minutes. No activity tables are involved.
 It starts paused and is independent of `npm run migrate` and memory enablement.
 Live requires explicit `AUTONOMY_DRY_RUN=false`, both enable flags, `AUTONOMY_PAUSED=false`
 and an administrator setting the singleton row's paused field to false.

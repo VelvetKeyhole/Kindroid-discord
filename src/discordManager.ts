@@ -448,7 +448,7 @@ async function initializeAllBots(botConfigs: BotConfig[], memory?: MemoryRuntime
     `Successfully initialized ${successfulBots.length} out of ${botConfigs.length} bots`
   );
 
-  reactions?.reportClients(new Set(successfulBots.map(client => client.user?.id)));
+  reactions?.reportClients(successfulBots);
   return successfulBots;
 }
 

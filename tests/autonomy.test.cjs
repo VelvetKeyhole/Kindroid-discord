@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { PGlite } = require("@electric-sql/pglite");
-const { Client, MessageType } = require("discord.js");
+const { Client, MessageType, ChannelType, PermissionFlagsBits: P } = require("discord.js");
 const { groups, loadAutonomy, Reactions } = require("../dist/autonomy");
 const { initializeAllBots, shutdownAllBots } = require("../dist/discordManager");
 
@@ -12,12 +12,13 @@ const profile = { guild, group: "island", channels: [channel], emoji: { warm: "�
 const env = { AUTONOMY_ENABLED: "true", AUTONOMY_REACTIONS_ENABLED: "true",
   AUTONOMY_PAUSED: "false", AUTONOMY_DRY_RUN: "false", AUTONOMY_KINS: JSON.stringify({[bot]:profile}) };
 const engine = (db, settings = env) => new Reactions(loadAutonomy(settings), db, settings, () => true);
-const allow = { query: async () => ({ rows: [{paused:false}] }) };
+const allow = { query: async () => ({ rows: [{paused:false,decision:"reserved"}] }) };
 function message(overrides = {}) {
   const sent = [];
   return {
     client: { user: { id:bot } }, guildId:guild, channelId:channel, id:"444444444444444444",
-    channel: { id:channel, isTextBased:()=>true, isDMBased:()=>false, isThread:()=>false,
+    channel: { id:channel, type:ChannelType.GuildText, guildId:guild, name:"public", guild:{roles:{everyone:{}}},
+      isTextBased:()=>true, isDMBased:()=>false, isThread:()=>false,
       client:{user:{id:bot}}, permissionsFor:()=>({has:()=>true}) },
     inGuild:()=>true, createdTimestamp:Date.now(), createdAt:new Date(), author:{bot:false,username:"human"},
     mentions:{users:new Set([bot])}, content:"<@" + bot + "> thanks", type:MessageType.Default,
@@ -27,12 +28,156 @@ function message(overrides = {}) {
 const reply = {type:MessageType.Reply, reference:{channelId:channel,messageId:"123"},
   content:"haha", mentions:{users:new Set()}, fetchReference:async()=>({author:{id:bot}})};
 
+// Synthetic stress fixtures only. No production authorization is derived from them.
+const ids = Array.from({length:19},(_,i)=>String(3000000000000000000n+BigInt(i)));
+const nineteen = {...env,AUTONOMY_KINS:JSON.stringify(Object.fromEntries(ids.map(id=>[id,profile])))};
+function addressed(id, overrides={}) {
+  return message({client:{user:{id}}, mentions:{users:new Set(ids)},
+    content:ids.map(x=>"<@"+x+">").join(" ")+" haha", ...overrides});
+}
+
+test("Vincent's verified profile parses unchanged; synthetic 19-client startup checks both modes", t=>{
+  const active = loadAutonomy({...env,AUTONOMY_KINS:readFileSync("docs/reactions-vincent.json","utf8")});
+  assert.equal(active.size,1);
+  assert.deepEqual(active.get("1549286701933789214"),{group:"island",guild:"1543388507756691548",
+    channels:[channel],emoji:{amused:"😂",warm:"❤️",surprised:"👀",celebrate:"👏"}});
+  const info=t.mock.method(console,"info",()=>{});
+  const warn=t.mock.method(console,"warn",()=>{});
+  const clients=ids.map((id,i)=>{
+    const ch=message().channel;
+    if(i===1) ch.permissionsFor=()=>({has:bit=>bit!==P.AddReactions});
+    return {user:{id,username:"fixture"+i}, guilds:{cache:new Map([[guild,{available:true,members:{me:{id}}}]])},
+      channels:{cache:new Map(i===0?[]:[[channel,ch]])}};
+  });
+  for(const dry of ["true","false"]){
+    const settings={...nineteen,AUTONOMY_DRY_RUN:dry};
+    const parsed=loadAutonomy(settings);
+    assert.equal(parsed.size,19);
+    new Reactions(parsed,undefined,settings).reportClients(clients);
+  }
+  const output=info.mock.calls.map(c=>c.arguments.join(" "));
+  assert.equal(output.filter(s=>s.includes("registered 19 matched 19 configured_channels 19 available 18 ready 17 missing_permissions 1")).length,2);
+  assert.ok(output.some(s=>s.includes("missing_permission AddReactions")));
+  assert.equal(warn.mock.callCount(),2);
+});
+
+test("startup only inventories verified members of configured servers", t=>{
+  const info=t.mock.method(console,"info",()=>{});
+  const warn=t.mock.method(console,"warn",()=>{});
+  const client=(id,server,available=true)=>({user:{id,username:"fixture"},
+    guilds:{cache:new Map([[server,{available,members:{me:{id}}}]])}});
+  engine().reportClients([client(bot,guild,false),client(other,other),client(ids[0],guild)]);
+  assert.deepEqual(info.mock.calls.map(c=>c.arguments).filter(a=>a[0].includes("bot_identity")),
+    [["[autonomy] bot_identity",ids[0],'"fixture"',"guild",guild]]);
+  assert.equal(warn.mock.calls[0].arguments.at(-1),"membership_unverified");
+});
+
+test("shared live claim survives concurrent workers, duplicates and restarts without charging losing Kins", async t=>{
+  const pg=new PGlite();
+  t.after(()=>pg.close());
+  t.mock.method(console,"info",()=>{});
+  const sql=readFileSync("migrations/autonomy.sql","utf8");
+  await pg.exec(sql);
+  await pg.exec("UPDATE autonomy_control SET paused=false");
+  const workers=[engine(pg,nineteen),engine(pg,nineteen)];
+  const inputs=ids.map(id=>addressed(id));
+  await Promise.all(inputs.flatMap(m=>workers.map(worker=>worker.consider(m))));
+  assert.equal(inputs.flatMap(m=>m.sent).length,2);
+  assert.equal(inputs.filter(m=>m.sent.length===1).length,2);
+  const attempts=await pg.query("SELECT bot_id FROM autonomy_reactions WHERE cardinality(attempts)>0");
+  assert.equal(attempts.rows.length,2);
+  await pg.exec(sql);
+  const restarted=engine(pg,nineteen);
+  await Promise.all(inputs.map(m=>restarted.consider(m)));
+  assert.equal(inputs.flatMap(m=>m.sent).length,2);
+  const loser=inputs.find(m=>!m.sent.length);
+  const winner=inputs.find(m=>m.sent.length);
+  await restarted.consider({...winner,id:"second"});
+  assert.equal(winner.sent.length,1);
+  await restarted.consider({...loser,id:"second"});
+  assert.equal(loser.sent.length,1);
+  await pg.exec("UPDATE autonomy_control SET paused=true");
+  const blocked=inputs.find(m=>!m.sent.length);
+  await restarted.consider({...blocked,id:"third"});
+  assert.equal(blocked.sent.length,0);
+  assert.equal((await pg.query("SELECT count(*)::int AS n FROM autonomy_message_claims")).rows[0].n,2);
+});
+
+test("19 concurrent previews share two slots, including duplicates, without storage or publication",async t=>{
+  const log=t.mock.method(console,"info",()=>{});
+  const dry=engine(undefined,{...nineteen,AUTONOMY_DRY_RUN:"true"});
+  const inputs=ids.map(id=>addressed(id));
+  await Promise.all([...inputs,...inputs].map(m=>dry.consider(m)));
+  const outcomes=log.mock.calls.map(c=>c.arguments);
+  assert.equal(outcomes.filter(args=>args.includes("would_react")).length,2);
+  assert.ok(outcomes.some(args=>args.includes("message_limit")));
+  assert.equal(inputs.flatMap(m=>m.sent).length,0);
+});
+
 test("disabled defaults, explicit groups and Unicode preferences", () => {
   assert.equal(loadAutonomy({}).size,0);
   assert.equal(loadAutonomy(env).size,1);
   for (const change of [{channels:[groups.deepspace.futureChannel]}, {emoji:{warm:"<:fake:123>"}}, {channels:[]}]) {
     assert.equal(loadAutonomy({...env,AUTONOMY_KINS:JSON.stringify({[bot]:{...profile,...change}})}).size,0);
   }
+});
+
+test("group isolation, public channel checks and sensitive language veto even an upbeat reply", async () => {
+  for(const invalid of [
+    {[bot]:profile,[other]:{...profile,guild:other}},
+    {[bot]:profile,[other]:{...profile,group:"deepspace"}},
+    {[bot]:{...profile,channels:[channel,channel]}}, [], null
+  ]) assert.equal(loadAutonomy({...env,AUTONOMY_KINS:JSON.stringify(invalid)}).size,0);
+
+  const settings={...env,AUTONOMY_KINS:JSON.stringify({
+    [bot]:profile,[other]:{...profile,group:"deepspace",channels:[groups.deepspace.futureChannel]}
+  })};
+  const cross=message({client:{user:{id:other}},content:"<@"+other+"> thanks",mentions:{users:new Set([other])}});
+  await engine(allow,settings).consider(cross);
+  assert.deepEqual(cross.sent,[]);
+  for(const change of [
+    {name:"confessional"}, {name:"production-only"}, {parent:{name:"private"},parentId:other},
+    {type:ChannelType.PrivateThread}, {permissionsFor:target=>({has:()=>target===bot})},
+    {permissionsFor:()=>({has:bit=>bit!==P.AddReactions})}
+  ]) {
+    const m=message({channel:{...message().channel,...change}});
+    await engine(allow).consider(m);
+    assert.deepEqual(m.sent,[]);
+  }
+  for(const visibility of ["private","production","confessional"]){
+    const m=message();
+    await engine(allow,{...env,MEMORY_CONTEXTS:JSON.stringify([{channelId:channel,visibility}])}).consider(m);
+    assert.deepEqual(m.sent,[]);
+  }
+  for(const text of ["haha I need help","thanks for listening about my **panic attack**",
+    "wow they passed away","please don’t react 😂","omg h​ospital","I'm not okay lol"]){
+    const m=message({content:"<@"+bot+"> "+text});
+    await engine(allow).consider(m,"haha");
+    assert.deepEqual(m.sent,[]);
+  }
+  const m=message();
+  await engine(allow).consider(m,"I am sorry about this emergency");
+  assert.deepEqual(m.sent,[]);
+});
+
+test("pause between reservation and Discord prevents sending; failed attempts retain slots",async t=>{
+  const pg=new PGlite();
+  t.after(()=>pg.close());
+  await pg.exec(readFileSync("migrations/autonomy.sql","utf8"));
+  await pg.exec("UPDATE autonomy_control SET paused=false");
+  const paused={query:async(sql,args)=>{
+    const result=await pg.query(sql,args);
+    if(sql.includes("autonomy_claim_reaction")) await pg.exec("UPDATE autonomy_control SET paused=true");
+    return result;
+  }};
+  const m=addressed(ids[0]);
+  await engine(paused,nineteen).consider(m);
+  assert.equal(m.sent.length,0);
+  await pg.exec("UPDATE autonomy_control SET paused=false");
+  await engine(pg,nineteen).consider(addressed(ids[1],{react:async()=>{throw Error()}}));
+  const next=addressed(ids[2]);
+  await engine(pg,nineteen).consider(next);
+  assert.equal(next.sent.length,0);
 });
 
 test("human mention uses reply tone; unpinged replies resolve the referenced author", async () => {
@@ -76,6 +221,25 @@ test("dry run defaults to preview, deduplicates, never writes; pause blocks live
   assert.deepEqual(m.sent,[]);
 });
 
+test("reaction pause and shared limits leave Vincent's independently scheduled activity untouched", async t=>{
+  const {ActivityManager,settings,activityProfiles}=require("../dist/activities/manager");
+  const [vincent]=activityProfiles();
+  const log=t.mock.method(console,"info",()=>{});
+  const c={user:{id:vincent.bot},isReady:()=>true};
+  const manager=new ActivityManager(settings({ACTIVITIES_ENABLED:"true",ACTIVITIES_PAUSED:"false"}),
+    [vincent],[c],undefined,()=>0,0);
+  await manager.tick(0);
+  const reactions=engine(undefined,{...nineteen,AUTONOMY_DRY_RUN:"true"});
+  await Promise.all(ids.map(id=>reactions.consider(addressed(id))));
+  await engine(allow,{...nineteen,AUTONOMY_PAUSED:"true"}).consider(addressed(ids[0]));
+  await manager.tick(180*60000-1);
+  const previews=()=>log.mock.calls.filter(c=>c.arguments.includes("would_set"));
+  assert.equal(previews().length,1);
+  await manager.tick(180*60000);
+  assert.equal(previews().length,2);
+  assert.ok(previews().every(c=>c.arguments[1]===vincent.bot));
+});
+
 test("Vincent dry-run traces real discord.js reply parsing and routing without login or inference", async t => {
   const vincent = "1549286701933789214", server = "1543388507756691548";
   const settings = {...env, AUTONOMY_DRY_RUN:"true", AUTONOMY_KINS:JSON.stringify({
@@ -89,7 +253,7 @@ test("Vincent dry-run traces real discord.js reply parsing and routing without l
   const profiles = loadAutonomy(settings);
   assert.deepEqual([...profiles.keys()],[vincent]);
   const pilot = new Reactions(profiles,undefined,settings);
-  pilot.reportClients(new Set([other]));
+  pilot.reportClients([{user:{id:other,username:"fixture"}}]);
   t.mock.method(Client.prototype,"login",async function(){this.user={id:vincent,username:"Vincent"};});
   t.mock.method(Client.prototype,"destroy",async()=>{});
   t.after(shutdownAllBots);
@@ -98,7 +262,7 @@ test("Vincent dry-run traces real discord.js reply parsing and routing without l
   const {Message} = require("discord.js");
   const react = t.mock.method(Message.prototype,"react",async()=>{});
   let permitted = true;
-  const mockChannel = {...message().channel,permissionsFor:()=>({has:()=>permitted})};
+  const mockChannel = {...message().channel,guildId:server,permissionsFor:()=>({has:()=>permitted})};
   const emit = async (cue, n=0, overrides={}) => {
     const m = new Message(client,{
       id:String((BigInt(Date.now()-1420070400000)<<22n)+BigInt(n)), type:MessageType.Reply,
