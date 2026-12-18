@@ -1,0 +1,106 @@
+import {EndBehaviorType,VoiceReceiver} from "@discordjs/voice";
+import {createHash} from "node:crypto";
+import Opus from "opusscript";
+import type {ConversationMessage} from "./types";
+
+export async function transcribe(pcm:Buffer,signal:AbortSignal) {
+  const {ElevenLabsClient}=await import("@elevenlabs/elevenlabs-js");
+  signal.throwIfAborted();
+  const client=new ElevenLabsClient({apiKey:process.env.ELEVENLABS_API_KEY});
+  const result=await client.speechToText.convert({
+    modelId:"scribe_v2",file:new File([new Uint8Array(pcm)],"turn.pcm"),
+    fileFormat:"pcm_s16le_16",tagAudioEvents:false
+  },{abortSignal:signal,maxRetries:0,timeoutInSeconds:20});
+  return "text" in result ? result.text.trim() : "";
+}
+
+type Speaker={name:string;bot:boolean};
+type Options={
+  receiver:VoiceReceiver;
+  bot:string;
+  member:(id:string)=>Speaker|undefined;
+  available:()=>boolean;
+  reply:(lines:ConversationMessage[],signal:AbortSignal)=>Promise<void>;
+  recognize?:typeof transcribe;
+};
+
+// One receiver per room. Group overlapping utterances into a single conversational turn.
+export function listen({receiver,bot,member,available,reply,recognize=transcribe}:Options) {
+  const active=new Map<string,()=>void>();
+  const pending=new Set<Promise<ConversationMessage|undefined>>();
+  let controller=new AbortController();
+  let stopped=false;
+  function human(id:string) {
+    const user=member(id);
+    return id!==bot && user && !user.bot ? user : undefined;
+  }
+  async function flush() {
+    const signal=controller.signal;
+    const count=pending.size;
+    const lines=await Promise.all(pending);
+    if(pending.size!==count) return;
+    if(stopped || signal.aborted || active.size || !pending.size) return;
+    pending.clear();
+    const valid=lines.filter((line):line is ConversationMessage=>!!line);
+    if(valid.length && available()) await reply(valid,signal);
+  }
+  function start(id:string) {
+    if(stopped || !human(id) || active.has(id) || !available()) return;
+    // New speech supersedes a reply still being prepared. Keep overlapping transcriptions.
+    if(!pending.size && !active.size) {
+      controller.abort();
+      controller=new AbortController();
+    }
+    const signal=controller.signal;
+    const decoder=new Opus(16000,1,Opus.Application.VOIP);
+    const stream=receiver.subscribe(id,{end:{behavior:EndBehaviorType.AfterInactivity,duration:850}});
+    const frames:Buffer[]=[];
+    let length=0,voiced=0;
+    const discard=()=>{for(const frame of frames)frame.fill(0);frames.length=0;};
+    const finish=(ok:boolean)=>{
+      if(!active.delete(id)) return;
+      clearTimeout(timer);
+      decoder.delete();
+      stream.destroy();
+      if(ok && voiced>=3 && !stopped && human(id)){
+        const audio=Buffer.concat(frames);
+        pending.add((async()=>{
+          try {
+            const text=await recognize(audio,signal);
+            const user=human(id);
+            if(user && text.trim() && !signal.aborted) return {username:user.name+" ["+createHash("sha256").update(id).digest("hex").slice(0,12)+"]",text};
+          } catch { if(!signal.aborted) console.warn("[voice] transcription unavailable"); }
+          finally { audio.fill(0); }
+        })());
+      }
+      discard();
+      if(!stopped && !active.size) void flush().catch(()=>console.warn("[voice] turn failed"));
+    };
+    const timer=setTimeout(()=>finish(false),60000);
+    active.set(id,()=>finish(false));
+    stream.on("data",(packet:Buffer)=>{
+      if(!active.has(id)) return;
+      try {
+        const frame=decoder.decode(packet);
+        length+=frame.length;
+        if(length>60*32000) return finish(false);
+        frames.push(frame);
+        for(let n=0;n<frame.length;n+=2) if(Math.abs(frame.readInt16LE(n))>160){voiced++;break;}
+      } catch { finish(false); }
+    });
+    stream.once("end",()=>finish(true));
+    stream.once("error",()=>finish(false));
+    stream.once("close",()=>finish(false));
+  }
+  function onStart(id:string) {
+    try { start(id); } catch { console.warn("[voice] receiver unavailable"); }
+  }
+  receiver.speaking.on("start",onStart);
+  return ()=>{
+    stopped=true;
+    controller.abort();
+    receiver.speaking.off("start",onStart);
+    for(const cancel of active.values()) cancel();
+    pending.clear();
+  };
+}

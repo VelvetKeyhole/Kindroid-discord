@@ -1,6 +1,7 @@
 import {ChannelType,ChatInputCommandInteraction,Client,MessageFlags,SlashCommandBuilder} from "discord.js";
 import {AudioPlayerStatus,VoiceConnectionStatus as State,createAudioPlayer,createAudioResource,
   entersState,joinVoiceChannel,StreamType,VoiceConnection} from "@discordjs/voice";
+import {listen} from "./listening";
 import {Readable} from "node:stream";
 import {callKindroidAI} from "./kindroidAPI";
 import type {BotConfig,ConversationMessage} from "./types";
@@ -12,6 +13,8 @@ const command=new SlashCommandBuilder().setName("voice").setDescription("Manage 
   .addSubcommand(s=>s.setName("join").setDescription("Join your voice channel without listening"))
   .addSubcommand(s=>s.setName("leave").setDescription("Disconnect and forget this voice session"))
   .addSubcommand(s=>s.setName("status").setDescription("Check voice connection and speech setup"))
+  .addSubcommand(s=>s.setName("listen").setDescription("Start paid transcription after informing everyone in your room"))
+  .addSubcommand(s=>s.setName("stop").setDescription("Immediately stop listening and cancel the spoken turn"))
   .addSubcommand(s=>s.setName("ask").setDescription("Paid Kindroid reply spoken to everyone in your voice channel")
     .addStringOption(o=>o.setName("question").setDescription("Question for this Kin").setRequired(true)));
 
@@ -33,8 +36,20 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
   let turns:ConversationMessage[]=[];
   const player=createAudioPlayer();
   player.on("error",()=>console.warn("[voice] playback failed"));
+  let stopListening:(()=>void)|undefined;
+  function stop(redeafen=true) {
+    const end=stopListening;
+    stopListening=undefined;
+    if(!end) return;
+    end();
+    const c=connection;
+    if(redeafen && c?.state.status===State.Ready && c.joinConfig.channelId){
+      if(!c.rejoin({channelId:c.joinConfig.channelId,selfDeaf:true,selfMute:false})) close(c);
+    }
+  }
   function close(c=connection) {
     if(!c || c!==connection) return;
+    stop(false);
     connection=undefined;
     turns=[];
     abort.abort();
@@ -46,8 +61,9 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
       || !admins.has(i.user.id) || !i.memberPermissions?.has("Administrator")) return "Administrator access required.";
     const action=i.options.getSubcommand();
     const available=voice && process.env.ELEVENLABS_API_KEY;
+    if(action==="stop"){ stop(); return "Listening off."; }
     if(action==="leave"){ close(); return "Disconnected."; }
-    if(action==="status") return (connection?.state.status??"Offline")+". Listening off. "+
+    if(action==="status") return (connection?.state.status??"Offline")+(stopListening?". Listening active. ":". Listening off. ")+
       (available?"Speech configured.":"Speech needs ELEVENLABS_API_KEY and VOICE_IDS.");
     const channel=i.member.voice.channel;
     if(channel?.type!==ChannelType.GuildVoice || !channel.viewable || (action==="join" && !channel.joinable) || !channel.speakable || i.guild.members.me?.voice.serverMute)
@@ -60,6 +76,8 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
       c.on("error",()=>console.warn("[voice] connection error"));
       c.on(State.Destroyed,()=>close(c));
       c.on(State.Disconnected,()=>{
+        stop(false);
+        c.joinConfig.selfDeaf=true;
         // Let discord.js resume transient losses. Never force a rejoin after removal.
         void entersState(c,State.Ready,15000).catch(()=>close(c));
       });
@@ -70,17 +88,64 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
       return "Connected. Listening is off. No audio is recorded.";
     }
     const c=connection;
-    if(action!=="ask" || !c || c.state.status!==State.Ready || channel.id!==c.joinConfig.channelId)
+    if((action!=="ask" && action!=="listen") || !c || c.state.status!==State.Ready || channel.id!==c.joinConfig.channelId)
       return "Use /voice join in your voice channel first.";
     if(!voice || !available) return "Speech is not configured. No request made.";
+    const current=()=>c===connection && c.state.status===State.Ready && i.member.voice.channelId===channel.id &&
+      channel.speakable && channel.viewable && !i.guild.members.me?.voice.serverMute;
+    if(action==="listen"){
+      if(stopListening) return "Listening is already active or starting.";
+      const noticeText="🎙️ Voice transcription ON. Human speech goes to ElevenLabs for transcription and Kindroid for replies. An administrator can use /voice stop.";
+      let cancelled=false;
+      stopListening=()=>{cancelled=true;};
+      try {
+        const notice=await channel.send({content:noticeText,allowedMentions:{parse:[]}});
+        const clear=()=>void notice.edit("Voice transcription OFF.").catch(()=>console.warn("[voice] notice update failed"));
+        if(cancelled){clear();return "Listening cancelled.";}
+        stopListening=clear;
+        if(!current() || !c.rejoin({channelId:channel.id,selfDeaf:false,selfMute:false})){
+          stop(); return "Unable to start listening.";
+        }
+        const release=listen({
+          receiver:c.receiver,bot:pilot,
+          member:id=>{
+            const m=channel.members.get(id);
+            return m && {name:m.displayName,bot:m.user.bot};
+          },
+          available:()=>current() && player.state.status===AudioPlayerStatus.Idle,
+          reply:async(lines,signal)=>{
+            const result=await respond(lines,signal,current,i.client.user.username,voice);
+            if(!signal.aborted && result!=="Playback started.") console.warn("[voice] spoken reply unavailable");
+          }
+        });
+        const changed=(before:import("discord.js").VoiceState,after:import("discord.js").VoiceState)=>{
+          if(after.guild.id!==guildId || before.channelId===after.channelId) return;
+          if(after.id===i.user.id || after.id===pilot ||
+            (after.channelId===channel.id && !after.member?.user.bot)) stop();
+        };
+        i.client.on("voiceStateUpdate",changed);
+        stopListening=()=>{
+          i.client.off("voiceStateUpdate",changed);
+          release();
+          player.stop(true);
+          turns=[];
+          clear();
+        };
+        return "Listening active. Use /voice stop to disable. Restart listening after new participants join.";
+      } catch {
+        if(!cancelled) stop();
+        return "Listening not started. Check Send Messages in the voice channel chat and voice access.";
+      }
+    }
+    const question={username:i.member.displayName,text:i.options.getString("question",true)};
+    return respond([question],abort.signal,current,i.client.user.username,voice);
+  }
+  async function respond(lines:ConversationMessage[],signal:AbortSignal,valid:()=>boolean,name:string,voice:string) {
     if(busy || player.state.status!==AudioPlayerStatus.Idle) return "Already answering.";
     busy=true;
-    const signal=abort.signal;
-    const current=()=>!signal.aborted && c===connection && c.state.status===State.Ready &&
-      i.member.voice.channelId===channel.id && channel.speakable && channel.viewable;
+    const current=()=>!signal.aborted && valid();
     try {
-      const question={username:i.member.displayName,text:i.options.getString("question",true)};
-      const result=await ask(config.sharedAiCode,[...turns,question],config.enableFilter,true);
+      const result=await ask(config.sharedAiCode,[...turns,...lines],config.enableFilter,true);
       if(result.type!=="success" || !result.reply.trim()) return "Kindroid did not return a reply.";
       if(!current()) return "Voice session changed. Cancelled.";
       const audio=await speak(voice,result.reply,signal);
@@ -88,7 +153,7 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
       player.play(createAudioResource(audio,{inputType:StreamType.OggOpus}));
       await entersState(player,AudioPlayerStatus.Playing,15000);
       if(!current()) return "Session ended.";
-      turns=[...turns,question,{username:i.client.user.username,text:result.reply}].slice(-30);
+      turns=[...turns,...lines,{username:name,text:result.reply}].slice(-30);
       return "Playback started.";
     } catch {
       player.stop(true);
@@ -108,6 +173,8 @@ export async function startVoice(bots:{client:Client;config:BotConfig}[]) {
   const guild=await bot.client.guilds.fetch(guildId);
   const registered=await guild.commands.create(command.toJSON());
   if(registered.applicationId!==pilot || registered.defaultMemberPermissions?.bitfield!==0n) return;
+  if(!["join","leave","ask","status","listen","stop"].every(name=>registered.options.some(o=>o.name===name)))
+    throw Error("Voice command registration incomplete");
   bot.client.on("interactionCreate",async i=>{
     if(!i.isChatInputCommand() || i.commandId!==registered.id) return;
     try {
@@ -117,5 +184,5 @@ export async function startVoice(bots:{client:Client;config:BotConfig}[]) {
     } catch { console.warn("[voice] interaction unavailable"); }
   });
   console.info("[voice] accessible rooms",guild.channels.cache.filter(c=>c.type===ChannelType.GuildVoice && c.viewable && c.joinable && c.speakable).size);
-  console.info("[voice] admin pilot registered, listening off",pilot);
+  console.info("[voice] admin pilot registered, listening off",pilot,registered.options.length);
 }
