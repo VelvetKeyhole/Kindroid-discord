@@ -1,4 +1,4 @@
-import {ChatInputCommandInteraction, Client, Events, MessageFlags, SlashCommandBuilder} from "discord.js";
+import {ActionRowBuilder,ButtonBuilder,ButtonStyle,ComponentType,ChatInputCommandInteraction, Client, Events, MessageFlags, SlashCommandBuilder} from "discord.js";
 import {readFile} from "node:fs/promises";
 import {createHmac} from "node:crypto";
 import {createDatabase} from "../database";
@@ -13,21 +13,29 @@ import {memberProfile,finishDelivery} from "./members";
 const profileCommand=new SlashCommandBuilder().setName("selfie-profile")
   .setDescription("Manage your own private reference photos for requested images")
   .addStringOption(o=>o.setName("action").setDescription("Your consent").setRequired(true).addChoices(
-    {name:"Register — I agree to private photo storage and OpenAI use for my requests",value:"register"},
+    {name:"Register my likeness and review public photo consent",value:"register"},
+    {name:"Acknowledge public photos (no change to references)",value:"acknowledge"},
     {name:"Withdraw permission for future use",value:"withdraw"}));
 
 const server="1543388507756691548";
 const costCommand=new SlashCommandBuilder().setName("selfie-cost")
   .setDescription("View private pilot estimates and remaining reservations").setDefaultMemberPermissions(0);
 export const selfieCommand = (bot:string) => new SlashCommandBuilder().setName("selfie")
-  .setDescription("Request a private photo of this Kin").setDefaultMemberPermissions(null)
+  .setDescription("Request a photo of this Kin. Member photos are posted publicly here.").setDefaultMemberPermissions(null)
   .addStringOption(o=>o.setName("perspective").setDescription("Camera perspective (default: selfie)").addChoices(
     ...Object.keys(perspectives).map(value=>({name:value,value}))))
   .addStringOption(o=>o.setName("details").setDescription("Describe the image in your own words (sent to OpenAI)"))
   .addStringOption(o=>o.setName("with").setDescription("Include yourself or one other Kin").addChoices(
     {name:"Me",value:"me"},
     ...[...selfieRoster].filter(([id])=>id!==bot).map(([value,{name}])=>({name,value}))
-      .sort((a,b)=>a.name.localeCompare(b.name))));
+      .sort((a,b)=>a.name.localeCompare(b.name))))
+  .addStringOption(o=>o.setName("visibility").setDescription("Administrator only. Default private for admins. Member photos are always public.").setAutocomplete(true));
+
+const posting=["ViewChannel","SendMessages","AttachFiles"] as const;
+const disclosure="Your reference files stay private and are used with OpenAI for approved requests. "+
+  "Successful member images are posted publicly in the approved channel where you request them. "+
+  "AI images may contain mistakes or be rejected by the provider. "+
+  "Use /selfie-profile → Withdraw to stop future use of your likeness. Existing public posts remain visible.";
 
 export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key:Buffer,
   admins:ReadonlySet<string>) {
@@ -43,9 +51,27 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
   }
   await i.deferReply({flags:MessageFlags.Ephemeral});
   if(i.commandName==="selfie-profile"){
-    const content=await memberProfile(pool,i.user,i.inCachedGuild()?i.member.displayName:i.user.displayName,
-      i.options.getString("action",true)).catch(()=>"Profile update not confirmed. Please retry or contact your administrator.");
-    await i.editReply({content,allowedMentions:{parse:[]}});
+    const action=i.options.getString("action",true);
+    const update=(value:string)=>memberProfile(pool,i.user,i.inCachedGuild()?i.member.displayName:i.user.displayName,value);
+    if(action!=="withdraw"){
+      const register=action==="register";
+      const button=new ButtonBuilder().setCustomId(i.id).setStyle(ButtonStyle.Primary)
+        .setLabel(register?"Agree to storage, OpenAI use and public photos":"I acknowledge public photos");
+      const message=await i.editReply({content:disclosure+(register?"":" This only acknowledges public output."),
+        components:[new ActionRowBuilder<ButtonBuilder>().addComponents(button)]});
+      const click=await message.awaitMessageComponent({componentType:ComponentType.Button,time:120000,
+        filter:b=>b.user.id===i.user.id && b.customId===i.id}).catch(()=>null);
+      if(!click){
+        await i.editReply({content:"No changes made. Run /selfie-profile to try again.",components:[]});
+        return;
+      }
+      await click.deferUpdate();
+    }
+    const content=await (async()=>{
+      if(action==="register") await update("acknowledge");
+      return update(action);
+    })().catch(()=>"Profile update not confirmed. Please retry or contact your administrator.");
+    await i.editReply({content,components:[],allowedMentions:{parse:[]}});
     return;
   }
   if(i.commandName==="selfie-cost"){
@@ -55,6 +81,14 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
   }
   let delivering=false;
   try {
+    const visibility=i.options.getString("visibility")?.toLowerCase()??null;
+    if(visibility!==null && (visibility!=="public" && (visibility!=="private" || !admin)))
+      throw new ReservationDenied(admin?"Choose Private or Public.":"Member photos are public. Leave visibility blank.");
+    const publish=!admin || visibility==="public";
+    const room=i.channel;
+    if(publish && (!room || room.id!==kin.channel || !room.isSendable() ||
+      !posting.every(p=>i.appPermissions?.has(p))))
+      throw new ReservationDenied("I need View Channel, Send Messages and Attach Files here to post photos.");
     const db=await pool.connect();
     let file;
     try {
@@ -72,16 +106,26 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
       });
     } finally { db.release(); }
     delivering=true;
-    await i.editReply({files:[file],allowedMentions:{parse:[]}});
-    if(!admin) await finishDelivery(pool,i.id,true).catch(()=>console.warn("[selfie] delivered, allowance pending",i.id));
+    if(!publish){
+      await i.editReply({files:[file],allowedMentions:{parse:[]}});
+      return;
+    }
+    check(room && room.id===kin.channel && room.isSendable());
+    const post=await room.send({files:[file],allowedMentions:{parse:[]},nonce:i.id,enforceNonce:true});
+    // A failed ephemeral receipt must never release a successfully posted allowance.
+    if(!admin) await finishDelivery(pool,i.id,true,post.createdAt).catch(()=>console.warn("[selfie] delivered, allowance pending",i.id));
+    await i.editReply({content:"Photo posted publicly in this channel."}).catch(()=>console.warn("[selfie] receipt failed"));
   } catch (error) {
     if(delivering && !admin) await finishDelivery(pool,i.id,false).catch(()=>console.warn("[selfie] failed, allowance pending",i.id));
     const content=error instanceof ReservationDenied ? "No image requested. "+error.message
       : error instanceof ImageFailure ? error.message+" No automatic retry."
       : delivering ? "Image generated but Discord delivery was not confirmed. Check /selfie-cost before retrying."
       : "Could not validate the request or access the registry. Check /selfie-cost before retrying.";
-    console.warn("[selfie]",bot,content);
-    await i.editReply({content,allowedMentions:{parse:[]}});
+    console.warn("[selfie]",bot,error instanceof ReservationDenied?"request denied":"request failed");
+    const message=admin ? content : delivering ? "Public delivery failed. No daily photo used."
+      : error instanceof ReservationDenied || error instanceof ImageFailure ? content
+      : "Photo unavailable. Please contact an administrator.";
+    await i.editReply({content:message,allowedMentions:{parse:[]}});
   }
 }
 
@@ -119,13 +163,16 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
     const guild=await client.guilds.fetch(server);
     const channel=await guild.channels.fetch(kin.channel);
     check(channel?.viewable);
+    console.info("[selfie] public permissions",bot,posting.every(p=>channel.permissionsFor(client.user!)?.has(p)));
     const definition=selfieCommand(bot).toJSON();
     const existing=(await guild.commands.fetch()).find(c=>c.name==="selfie" && c.type===1);
     const command=existing ? await guild.commands.edit(existing.id,definition)
       : await guild.commands.create(definition);
     const verified=await guild.commands.fetch(command.id,{force:true});
     check(verified.applicationId===bot && verified.defaultMemberPermissions===null);
-    check(verified.options.length===3 && verified.options.every(o=>o.type===3 && !o.required));
+    check(verified.options.length===4 && verified.options.every(o=>o.type===3 && !o.required));
+    const visibility=verified.options.find(o=>o.name==="visibility");
+    check(visibility && "autocomplete" in visibility && visibility.autocomplete);
     const partner=verified.options.find(o=>o.name==="with");
     const expected=new Map(selfieRoster);
     expected.delete(bot);
@@ -142,6 +189,10 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
     check(option && "choices" in option && option.choices?.map(c=>c.value).join()===Object.keys(perspectives).join());
     let costId:string|undefined,profileId:string|undefined;
     client.on("interactionCreate",i=>{
+      if(i.isAutocomplete() && i.commandId===command.id){
+        const admin=admins.has(i.user.id) && i.memberPermissions?.has("Administrator");
+        void i.respond(admin?[{name:"Private",value:"private"},{name:"Public",value:"public"}]:[]).catch(()=>{});
+      }
       if(i.isChatInputCommand() && (i.commandId===command.id || i.commandId===costId || i.commandId===profileId))
         void handleSelfie(i,pool,key,admins).catch(()=>console.warn("[selfie] interaction failed"));
     });

@@ -11,6 +11,10 @@ export async function memberProfile(db:Database,user:{id:string;bot:boolean;disp
       WHERE bot_id=$1 AND member_name IS NOT NULL`,[user.id]);
     return "Future use of your references is disabled. Stored files are not deleted. Requests already sent cannot be recalled.";
   }
+  if(action==="acknowledge"){
+    await db.query("INSERT INTO selfie_private.public_output_consent(user_id) VALUES($1) ON CONFLICT DO NOTHING",[user.id]);
+    return "Public photo visibility acknowledged. Your reference permissions are unchanged.";
+  }
   check(action==="register");
   const result=await db.query(`INSERT INTO selfie_private.identities AS i(bot_id,member_name,opted_in_at)
     VALUES ($1,$2,now()) ON CONFLICT(bot_id) DO UPDATE SET member_name=excluded.member_name,
@@ -20,8 +24,8 @@ export async function memberProfile(db:Database,user:{id:string;bot:boolean;disp
   return "Registered. Privately provide Face and Body photos to your administrator for upload and approval. Secondary Angle is optional. Choose With → Me for your own photo. Use /selfie-profile withdraw to stop future use.";
 }
 
-export async function finishDelivery(db:Database,requestId:string,delivered:boolean) {
+export async function finishDelivery(db:Database,requestId:string,delivered:boolean,postedAt?:Date) {
   await db.query(`UPDATE selfie_private.requests SET delivery_pending=false,
-    delivered_at=CASE WHEN $2 THEN clock_timestamp() END
-    WHERE request_id=$1 AND delivery_pending`,[requestId,delivered]);
+    delivered_at=CASE WHEN $2 THEN coalesce($3::timestamptz,clock_timestamp()) END
+    WHERE request_id=$1 AND delivery_pending`,[requestId,delivered,postedAt??null]);
 }

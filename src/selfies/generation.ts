@@ -88,10 +88,13 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
     check(/^[1-9]\d{16,19}$/.test(req.requester));
     if(!req.admin){
       if(!control.community_enabled) throw new ReservationDenied("Community images are not enabled yet. You can register with /selfie-profile.");
-      const {rows:[day]}=await db.query(`SELECT bool_or(delivery_pending) pending,
+      const {rows:[day]}=await db.query(`SELECT
+        EXISTS(SELECT FROM selfie_private.public_output_consent WHERE user_id=$1) acknowledged,
+        bool_or(delivery_pending) pending,
         bool_or((delivered_at AT TIME ZONE 'America/Chicago')::date =
           (clock_timestamp() AT TIME ZONE 'America/Chicago')::date) used
         FROM selfie_private.requests WHERE allowance_user=$1`,[req.requester]);
+      if(!day.acknowledged) throw new ReservationDenied("Use /selfie-profile → Acknowledge public photos before requesting a public image.");
       if(day.pending) throw new ReservationDenied("Your previous photo is still pending.");
       if(day.used) throw new ReservationDenied("You've received today's photo. Come back after midnight Chicago time.");
     }
@@ -115,10 +118,12 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
       const missing=slots.filter(slot=>slot!=="angle" && !state.active.includes(slot)).map(slot=>labels[slot]);
       if(member && (missing.length || !state.approved)) throw new ReservationDenied(
         "Ask your administrator to "+(missing.length?"upload "+missing.join(" and ")+" and approve your references.":"approve your current references."));
+      if(!req.admin && !member && (missing.length || !state.approved))
+        throw new ReservationDenied(name+" is not ready for generation. Please contact an administrator.");
       if(missing.length) throw new ReservationDenied(`Upload these references for ${name}: ${missing.join(", ")}.`);
       if(!state.approved) throw new ReservationDenied(
         `${name} has the required references stored. Revision ${revision} is not approved for transfer to OpenAI. Authorize it in the reference manager. No budget reserved.`);
-      if(state.pending) throw new ReservationDenied(`A request for ${name} is still pending. Check /selfie-cost.`);
+      if(state.pending) throw new ReservationDenied(`A request for ${name} is still pending.`);
     }
     const {rows:[state]}=await db.query(`
       SELECT EXISTS(SELECT FROM selfie_private.requests WHERE request_id=$1) AS duplicate,
@@ -126,7 +131,7 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
       [req.requestId]);
     if(state.duplicate) throw new ReservationDenied("This Discord request was already processed.");
     if(!(Number(state.reserved)+control.reserve_cents<=control.lifetime_cents))
-      throw new ReservationDenied("The shared lifetime budget cannot cover another $0.25 reservation. Check /selfie-cost.");
+      throw new ReservationDenied(req.admin?"The shared lifetime budget cannot cover another $0.25 reservation. Check /selfie-cost.":"The community photo budget is exhausted.");
     await load?.(sets);
     const result=await db.query(`
       INSERT INTO selfie_private.requests(request_id,bot_id,revision,reserved_cents,model,quality,dimensions,companion_id,companion_revision,allowance_user,delivery_pending)
@@ -160,7 +165,7 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
       for(const [index,subject] of subjects.entries()) for(const slot of slots){
         if(!sets[index].includes(slot)) continue;
         const bytes=await readReference(db,key,subject.bot,slot).catch(()=>undefined);
-        if(!bytes) throw new ReservationDenied(`Cannot read ${selfieRoster.get(subject.bot)?.name??"member"}'s ${slot} reference.`);
+        if(!bytes) throw new ReservationDenied(!req.admin?"Photo unavailable. Contact an administrator.":`Cannot read ${selfieRoster.get(subject.bot)?.name??"member"}'s ${slot} reference.`);
         images.push(bytes);
       }
     });

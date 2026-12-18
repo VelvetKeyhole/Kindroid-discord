@@ -85,15 +85,51 @@ test("private Vincent command binds revision 3 and returns only the generated at
   assert.equal(fake.mock.callCount(),1);
   await handleSelfie({...sips,channelId:"1543547520444272690"},pool,key,admins);
   assert.equal(fake.mock.calls[1].arguments[3].bot,adrian);
+  const deliveries=[],posts=[];
+  pool.query=async(sql,params)=>deliveries.push(params[1]);
+  const channel={id:i.channelId,isSendable:()=>true,send:async p=>{posts.push(p);return {createdAt:new Date()};}};
+  const run=patch=>handleSelfie({...i,channel,...patch},pool,key,admins);
+  const options=values=>({getString:name=>values[name]??null});
+  await run({options:options({visibility:"public"})});
+  assert.equal(posts.length,1);
+  assert.deepEqual(deliveries,[]);
+  const user={id:"777777777777777777",displayName:"admin"};
+  await run({user,options:options({visibility:"private"})});
+  assert.match(reply.content,/public/);
+  await run({user,appPermissions:{has:p=>p!=="AttachFiles"}});
+  assert.match(reply.content,/Attach Files/);
+  assert.equal(fake.mock.callCount(),3);
+  for(const other of [null,"me",adrian]) await run({user,options:options({with:other,details:"private prompt"})});
+  assert.equal(posts.length,4);
+  for(const post of posts)assert.deepEqual(post,{files:[file],nonce:i.id,enforceNonce:true,allowedMentions:{parse:[]}});
+  assert.equal(fake.mock.calls[4].arguments[3].companion.bot,user.id);
+  assert.deepEqual(deliveries,[true,true,true]);
+  await run({user,channel:{...channel,send:async()=>{throw Error("failed");}}});
+  assert.match(reply.content,/Public delivery failed/);
+  assert.equal(reply.files,undefined);
+  await run({user,editReply:async()=>{throw Error("receipt failed");}});
+  assert.deepEqual(deliveries,[true,true,true,false,true]);
+  const profile={user,commandName:"selfie-profile",inCachedGuild:()=>false,options:options({action:"acknowledge"})};
+  let confirmed=false;
+  await run({...profile,editReply:async p=>{
+    if(!p.components.length)return;
+    assert.match(p.content,/private.*publicly.*mistakes.*rejected.*Withdraw/);
+    return {awaitMessageComponent:async opts=>{
+      assert.equal(opts.filter({user:i.user,customId:i.id}),false);
+      assert.ok(opts.filter({user,customId:i.id}));
+      return {deferUpdate:async()=>{confirmed=true;}};
+    }};
+  }});
+  assert.ok(confirmed);
 });
 
-test("three optional fields and exactly the other seventeen named Kins",()=>{
+test("four optional fields and exactly the other seventeen named Kins",()=>{
   const {photoPrompt}=require("../dist/selfies/generation");
   const {selfieCommand}=require("../dist/selfies/discord");
   const {selfieRoster}=require("../dist/selfies/roster");
   for(const bot of selfieRoster.keys()){
     const opts=selfieCommand(bot).toJSON().options;
-    assert.deepEqual(opts.map(o=>o.name),["perspective","details","with"]);
+    assert.deepEqual(opts.map(o=>o.name),["perspective","details","with","visibility"]);
     assert.deepEqual(new Map(opts[2].choices.map(c=>[c.value,c.name])),
       new Map([...selfieRoster].filter(([id])=>id!==bot).map(([id,k])=>[id,k.name])).set("me","Me"));
   }
@@ -124,6 +160,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await db.exec(migration);
   await db.exec(await readFile("migrations/selfie-accounting.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-companion.sql","utf8"));
+  await db.exec(await readFile("migrations/selfie-public.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-community.sql","utf8"));
   const key=randomBytes(32),actor="333333333333333333",bot="111111111111111111",other="222222222222222222";
   const admin=(id=actor,secret=key)=>new ReferenceAdmin(db,secret,id,new Set([actor]),new Set([bot,other]));
@@ -252,6 +289,8 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     const photo={...request,admin:false,requester:user.id,requestId:"888888888888888888",companion:{bot:user.id,revision:2}};
     await assert.rejects(reserve(db,photo),/not enabled/);
     await db.exec("UPDATE selfie_private.control SET community_enabled=true");
+    await assert.rejects(reserve(db,photo),/Acknowledge/);
+    await memberProfile(db,user,"Test","acknowledge");
     await assert.rejects(reserve(db,photo),/opt in/);
     for(const name of ["Test","Changed"]) await memberProfile(db,user,name,"register");
     assert.deepEqual((await db.query("SELECT member_name FROM selfie_private.identities WHERE member_name IS NOT NULL")).rows,[{member_name:"Changed"}]);
@@ -265,6 +304,10 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await manager.revokeGeneration(user.id,2);
     await assert.rejects(reserve(db,photo),/approve/);
     await manager.approveGeneration(entries);
+    await db.exec("DELETE FROM selfie_private.public_output_consent");
+    await assert.rejects(reserve(db,photo),/Acknowledge/);
+    await memberProfile(db,user,"Changed","acknowledge");
+    assert.equal((await manager.generationStatus(user.id))[0].authorized,true);
     network.mock.mockImplementation(async()=>({ok:false,status:429,json:async()=>({})}));
     await assert.rejects(generateSelfie(db,key,vincent,photo),/429/);
     photo.requestId="888888888888888889";
