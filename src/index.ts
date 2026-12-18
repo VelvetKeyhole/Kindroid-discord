@@ -134,6 +134,8 @@ async function main(): Promise<void> {
     }
     console.log("All bots initialized successfully!");
     void startSelfiePilot(clients).catch(()=>console.warn("[selfie] disabled: configuration"));
+    void import("./voice").then(m=>m.startVoice(connectedBots(botConfigs)))
+      .catch(()=>console.warn("[voice] pilot unavailable"));
 
     // Handle graceful shutdown
     process.on("SIGINT", async () => {

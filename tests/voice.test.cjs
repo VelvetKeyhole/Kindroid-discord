@@ -1,0 +1,50 @@
+const test=require("node:test");
+const assert=require("node:assert/strict");
+const {EventEmitter}=require("node:events");
+const {voicePilot}=require("../dist/voice");
+const {VoiceConnectionStatus:S}=require("@discordjs/voice");
+const {ChannelType}=require("discord.js");
+test("manual deafened voice pilot, identity, recovery and no paid retry",async t=>{
+  const previous=process.env.ELEVENLABS_API_KEY;
+  process.env.ELEVENLABS_API_KEY="fixture";
+  t.after(()=>{if(previous===undefined)delete process.env.ELEVENLABS_API_KEY;else process.env.ELEVENLABS_API_KEY=previous;});
+  const id=process.env.VOICE_BOT_ID||"1549286701933789214";
+  const channel={id:"room",viewable:true,joinable:true,speakable:true,type:ChannelType.GuildVoice};
+  const interaction=action=>({applicationId:id,client:{user:{id}},guildId:"1543388507756691548",
+    memberPermissions:{has:()=>true},guild:{members:{}},member:{displayName:"Owner",voice:{channel,channelId:"room"}},
+    user:{id:"admin"},inCachedGuild:()=>true,options:{getSubcommand:()=>action,getString:()=>"Question"}});
+  const c=Object.assign(new EventEmitter(),{state:{status:S.Ready},subscribe(){},destroy(){this.state.status=S.Destroyed;}});
+  const join=t.mock.fn(opts=>{c.joinConfig=opts;return c;});
+  const ask=t.mock.fn(async()=>({type:"success",reply:"reply"}));
+  const speak=t.mock.fn(async()=>{throw Error("offline");});
+  const {handle}=voicePilot({sharedAiCode:"fixture"},new Set(["admin"]),"mock",join,ask,speak);
+  assert.match(await handle({...interaction("join"),user:{id:"other"}}),/Administrator/);
+  channel.speakable=false;
+  assert.match(await handle(interaction("join")),/Speak/);
+  channel.speakable=true;
+  await Promise.all([handle(interaction("join")),handle(interaction("join"))]);
+  assert.equal(join.mock.callCount(),1);
+  assert.equal(c.joinConfig.selfDeaf,true);
+  assert.equal(c.joinConfig.group,id);
+  c.state.status=S.Disconnected;
+  c.emit(S.Disconnected);
+  c.state.status=S.Ready;
+  c.emit(S.Ready);
+  channel.joinable=false;
+  await Promise.all([handle(interaction("ask")),handle(interaction("ask"))]);
+  assert.equal(ask.mock.callCount(),1);
+  assert.equal(ask.mock.calls[0].arguments[1][0].username,"Owner");
+  assert.equal(speak.mock.callCount(),1);
+  assert.equal(speak.mock.calls[0].arguments[1],"reply");
+  await handle(interaction("leave"));
+  assert.equal(c.state.status,S.Destroyed);
+  assert.ok(speak.mock.calls[0].arguments[2].aborted);
+  assert.match(await handle(interaction("status")),/Offline/);
+});
+test("Ogg Opus passes directly to Discord without transcoding",()=>{
+  const {createAudioResource,StreamType}=require("@discordjs/voice");
+  const stream=new (require("node:stream").PassThrough)();
+  const resource=createAudioResource(stream,{inputType:StreamType.OggOpus});
+  assert.equal(resource.edges.length,1);
+  stream.end();
+});
