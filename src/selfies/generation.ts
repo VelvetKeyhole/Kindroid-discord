@@ -16,7 +16,7 @@ interface Subject {
 export interface SelfieRequest extends Subject {
   kind:"explicit";
   requestId:string;
-  companion?:Subject;
+  companions?:Subject[];
   requester:string;
   admin:boolean;
   perspective?:keyof typeof perspectives;
@@ -24,19 +24,36 @@ export interface SelfieRequest extends Subject {
 }
 
 type Profile={appearance:string;features:string};
-export function photoPrompt(req:SelfieRequest,profile:Profile,second?:Profile,counts=[3,3]) {
-  const refs=(start:number,n:number)=>`Images ${start}–${start+n-1} only (face, body${n===3?", secondary angle":""})`;
-  const identity=req.companion && second ? [
-    "One photograph of exactly two distinct people together. Keep them separate, without swapping, blending or duplicating identities.",
-    `${refs(1,counts[0])}: ${selfieRoster.get(req.bot)!.name} (primary subject). ${profile.appearance} ${profile.features}`,
-    `${refs(1+counts[0],counts[1])}: ${selfieRoster.get(req.companion.bot)?.name??"the requesting member"}. ${second.appearance} ${second.features}`,
+function participants(req:SelfieRequest) {
+  const people=[req,...(req.companions??[])];
+  if(people.length>4 || new Set(people.map(p=>p.bot)).size!==people.length)
+    throw new ReservationDenied("Select up to four different people, including the primary Kin. Choose Me only once.");
+  for(const person of people.slice(1)) check(selfieRoster.has(person.bot) || person.bot===req.requester);
+  return people;
+}
+
+export function photoPrompt(req:SelfieRequest,profile:Profile,others:Profile[]=[],counts=[3]) {
+  const group=others.length>0;
+  const subjects=participants(req);
+  const placements=[[],[],["left","right"],["left","center","right"],["left","center-left","center-right","right"]];
+  let start=1;
+  const identity=group ? [
+    `One photograph of exactly ${subjects.length} distinct people together. Do not swap, blend or duplicate identities.`,
+    "Use these positions from the viewer's left unless the requested scene specifies another arrangement. The primary subject operates the camera for selfies and mirror shots.",
+    ...[profile,...others].map((p,i)=>{
+      const end=start+counts[i]-1;
+      const refs=`Images ${start}–${end} only (face, body${counts[i]===3?", secondary angle":""})`;
+      start=end+1;
+      const name=selfieRoster.get(subjects[i].bot)?.name??"the requesting member (Me)";
+      return `${refs}: ${name} (${i===0?"primary subject, ":""}${placements[subjects.length][i]}). ${p.appearance} ${p.features}`;
+    })
   ] : ["Prioritize image one for facial identity. Use image two for body proportions."+(counts[0]===3?" Use image three for facial angles.":"")];
   return [
     perspectives[req.perspective??"selfie"],
     ...identity,
-    "Preserve hairstyle, tattoos, skin tone and distinguishing features.",
-    ...(!second?[profile.appearance,profile.features]:[]),
-    req.details || (second?"Capture a natural moment together.":"Create a natural photograph that suits the person in the references."),
+    "Preserve facial identity, body proportions, hairstyle, tattoos, skin tone and distinguishing features.",
+    ...(!group?[profile.appearance,profile.features]:[]),
+    req.details || (group?"Capture a natural moment together.":"Create a natural photograph that suits the person in the references."),
   ].filter(Boolean).join("\n");
 }
 
@@ -45,7 +62,7 @@ export class ImageFailure extends Error {}
 
 async function edit(prompt:string,images:Buffer[],record:(usage?:Usage)=>void) {
   const key=process.env.OPENAI_API_KEY;
-  check(key && images.length>=2 && images.length<=6);
+  check(key && images.length>=2 && images.length<=12);
   const body=new FormData();
   body.set("model",settings.model);
   body.set("prompt",prompt);
@@ -99,9 +116,9 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
       if(day.used) throw new ReservationDenied("You've received today's photo. Come back after midnight Chicago time.");
     }
     const sets:string[][]=[];
-    for(const subject of req.companion?[req,req.companion]:[req]){
+    for(const subject of participants(req)){
       const {bot,revision}=subject;
-      const member=subject===req.companion && !selfieRoster.has(bot);
+      const member=subject!==req && !selfieRoster.has(bot);
       if(member) check(bot===req.requester);
       const name=selfieRoster.get(bot)?.name??"your profile";
       const {rows:[state]}=await db.query(`
@@ -110,7 +127,7 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
         EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND revision=$2
         AND generation_revision=revision) AS approved,
         ARRAY(SELECT slot FROM selfie_private.refs WHERE bot_id=$1 AND retired_at IS NULL) AS active,
-        EXISTS(SELECT FROM selfie_private.requests WHERE (bot_id=$1 OR companion_id=$1) AND status='pending') AS pending`,
+        EXISTS(SELECT FROM selfie_private.requests WHERE $1 IN (bot_id,companion_id,companion2_id,companion3_id) AND status='pending') AS pending`,
       [bot,revision]);
       const labels={face:"Face",body:"Body",angle:"Secondary Angle"};
       if(member && !state.consent) throw new ReservationDenied("Use /selfie-profile to opt in, then ask an administrator to upload and approve your photos.");
@@ -133,11 +150,14 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
     if(!(Number(state.reserved)+control.reserve_cents<=control.lifetime_cents))
       throw new ReservationDenied(req.admin?"The shared lifetime budget cannot cover another $0.25 reservation. Check /selfie-cost.":"The community photo budget is exhausted.");
     await load?.(sets);
+    const [first,second,third]=req.companions??[];
     const result=await db.query(`
-      INSERT INTO selfie_private.requests(request_id,bot_id,revision,reserved_cents,model,quality,dimensions,companion_id,companion_revision,allowance_user,delivery_pending)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+      INSERT INTO selfie_private.requests(request_id,bot_id,revision,reserved_cents,model,quality,dimensions,companion_id,companion_revision,allowance_user,delivery_pending,
+        companion2_id,companion2_revision,companion3_id,companion3_revision)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
       ON CONFLICT DO NOTHING RETURNING request_id`,[req.requestId,req.bot,req.revision,control.reserve_cents,settings.model,settings.quality,settings.size,
-        req.companion?.bot??null,req.companion?.revision??null,req.admin?null:req.requester,!req.admin]);
+        first?.bot??null,first?.revision??null,req.admin?null:req.requester,!req.admin,
+        second?.bot??null,second?.revision??null,third?.bot??null,third?.revision??null]);
     if(!result.rows.length) throw new ReservationDenied("This Discord request was already processed.");
   });
 }
@@ -155,8 +175,7 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
   check(selfieRoster.has(req.bot) && process.env.OPENAI_API_KEY,"Generation disabled");
   check(req.kind==="explicit" && req.bot===authenticatedBot && /^[1-9]\d{16,19}$/.test(req.requestId));
   check(Object.prototype.hasOwnProperty.call(perspectives,req.perspective??"selfie"));
-  if(req.companion) check((selfieRoster.has(req.companion.bot) || req.companion.bot===req.requester) && req.companion.bot!==req.bot);
-  const subjects=req.companion?[req,req.companion]:[req];
+  const subjects=participants(req);
   const images:Buffer[]=[];
   let counts:number[]=[];
   try {
@@ -179,8 +198,9 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
   let stage="Could not confirm the current reference approval and pilot status.";
   try {
     const profile=await approved(db,req,req.admin);
-    const second=req.companion?await approved(db,req.companion,req.admin):undefined;
-    const prompt=photoPrompt(req,profile,second,counts);
+    const others:Profile[]=[];
+    for(const subject of subjects.slice(1)) others.push(await approved(db,subject,req.admin));
+    const prompt=photoPrompt(req,profile,others,counts);
     stage="OpenAI transport failed or returned an unreadable image.";
     const attachment=await edit(prompt,images,value=>{usage=accounting(value);});
     status="complete";

@@ -20,16 +20,19 @@ const profileCommand=new SlashCommandBuilder().setName("selfie-profile")
 const server="1543388507756691548";
 const costCommand=new SlashCommandBuilder().setName("selfie-cost")
   .setDescription("View private pilot estimates and remaining reservations").setDefaultMemberPermissions(0);
-export const selfieCommand = (bot:string) => new SlashCommandBuilder().setName("selfie")
+const selections=["with","with2","with3"];
+export const selfieCommand = (bot:string) => {
+  const command=new SlashCommandBuilder().setName("selfie")
   .setDescription("Request a photo of this Kin. Member photos are posted publicly here.").setDefaultMemberPermissions(null)
   .addStringOption(o=>o.setName("perspective").setDescription("Camera perspective (default: selfie)").addChoices(
     ...Object.keys(perspectives).map(value=>({name:value,value}))))
-  .addStringOption(o=>o.setName("details").setDescription("Describe the image in your own words (sent to OpenAI)"))
-  .addStringOption(o=>o.setName("with").setDescription("Include yourself or one other Kin").addChoices(
+  .addStringOption(o=>o.setName("details").setDescription("Describe the image in your own words (sent to OpenAI)"));
+  for(const name of selections) command.addStringOption(o=>o.setName(name).setDescription("Include yourself or another Kin. Choose each person once.").addChoices(
     {name:"Me",value:"me"},
     ...[...selfieRoster].filter(([id])=>id!==bot).map(([value,{name}])=>({name,value}))
-      .sort((a,b)=>a.name.localeCompare(b.name))))
-  .addStringOption(o=>o.setName("visibility").setDescription("Administrator only. Default private for admins. Member photos are always public.").setAutocomplete(true));
+      .sort((a,b)=>a.name.localeCompare(b.name))));
+  return command.addStringOption(o=>o.setName("visibility").setDescription("Administrator only. Default private for admins. Member photos are always public.").setAutocomplete(true));
+};
 
 const posting=["ViewChannel","SendMessages","AttachFiles"] as const;
 const disclosure="Your reference files stay private and are used with OpenAI for approved requests. "+
@@ -92,15 +95,22 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
     const db=await pool.connect();
     let file;
     try {
-      const selection=i.options.getString("with");
-      const other=selection==="me"?i.user.id:selection;
-      if(selection!=="me" && other!==null && (other===bot || !selfieRoster.has(other)))
-        throw new ReservationDenied("Choose a different eligible Kin.");
+      const ids=new Set([bot]);
+      const companions=[];
+      for(const field of selections){
+        const value=i.options.getString(field);
+        if(value===null) continue;
+        if(value!=="me" && !selfieRoster.has(value)) throw new ReservationDenied("Choose an eligible Kin or Me.");
+        const id=value==="me"?i.user.id:value;
+        if(ids.has(id)) throw new ReservationDenied("Each person can appear only once, including Me and the primary Kin.");
+        ids.add(id);
+      }
       const revision=async(id:string)=>(await db.query(
         "SELECT revision FROM selfie_private.identities WHERE bot_id=$1",[id])).rows[0]?.revision??0;
+      for(const id of ids) if(id!==bot) companions.push({bot:id,revision:await revision(id)});
       file=await generateSelfie({query:db.query.bind(db)},key,bot,{
         kind:"explicit",bot,requester:i.user.id,admin,revision:await revision(bot),requestId:i.id,
-        ...(other ? {companion:{bot:other,revision:await revision(other)}} : {}),
+        companions,
         perspective:(i.options.getString("perspective")??"selfie") as SelfieRequest["perspective"],
         details:i.options.getString("details")??undefined,
       });
@@ -170,19 +180,21 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
       : await guild.commands.create(definition);
     const verified=await guild.commands.fetch(command.id,{force:true});
     check(verified.applicationId===bot && verified.defaultMemberPermissions===null);
-    check(verified.options.length===4 && verified.options.every(o=>o.type===3 && !o.required));
+    check(verified.options.length===6 && verified.options.every(o=>o.type===3 && !o.required));
     const visibility=verified.options.find(o=>o.name==="visibility");
     check(visibility && "autocomplete" in visibility && visibility.autocomplete);
-    const partner=verified.options.find(o=>o.name==="with");
-    const expected=new Map(selfieRoster);
-    expected.delete(bot);
-    check(partner && "choices" in partner && partner.choices?.length===18);
-    for(const choice of partner.choices){
-      const id=String(choice.value);
-      if(id==="me" && choice.name==="Me") continue;
-      check(expected.get(id)?.name===choice.name && expected.delete(id));
+    for(const name of selections){
+      const partner=verified.options.find(o=>o.name===name);
+      const expected=new Map(selfieRoster);
+      expected.delete(bot);
+      check(partner && "choices" in partner && partner.choices?.length===18);
+      for(const choice of partner.choices){
+        const id=String(choice.value);
+        if(id==="me" && choice.name==="Me") continue;
+        check(expected.get(id)?.name===choice.name && expected.delete(id));
+      }
+      check(expected.size===0);
     }
-    check(expected.size===0);
     const details=verified.options.find(o=>o.name==="details");
     check(details && !("choices" in details && details.choices?.length));
     const option=verified.options.find(o=>o.name==="perspective");
@@ -196,7 +208,7 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
       if(i.isChatInputCommand() && (i.commandId===command.id || i.commandId===costId || i.commandId===profileId))
         void handleSelfie(i,pool,key,admins).catch(()=>console.warn("[selfie] interaction failed"));
     });
-    console.info("[selfie] command verified",bot,kin.channel);
+    console.info("[selfie] command verified",bot,kin.channel,"group4");
     try {
       const profile=await guild.commands.create(profileCommand.toJSON());
       check(profile.applicationId===bot && profile.defaultMemberPermissions===null);
