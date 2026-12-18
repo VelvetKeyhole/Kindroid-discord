@@ -8,15 +8,24 @@ import type {Pool} from "pg";
 import {generateSelfie, ImageFailure, perspectives, ReservationDenied, SelfieRequest} from "./generation";
 import {spendingReport} from "./accounting";
 
+import {memberProfile,finishDelivery} from "./members";
+
+const profileCommand=new SlashCommandBuilder().setName("selfie-profile")
+  .setDescription("Manage your own private reference photos for requested images")
+  .addStringOption(o=>o.setName("action").setDescription("Your consent").setRequired(true).addChoices(
+    {name:"Register — I agree to private photo storage and OpenAI use for my requests",value:"register"},
+    {name:"Withdraw permission for future use",value:"withdraw"}));
+
 const server="1543388507756691548";
 const costCommand=new SlashCommandBuilder().setName("selfie-cost")
   .setDescription("View private pilot estimates and remaining reservations").setDefaultMemberPermissions(0);
 export const selfieCommand = (bot:string) => new SlashCommandBuilder().setName("selfie")
-  .setDescription("Request a private photo of this Kin").setDefaultMemberPermissions(0)
+  .setDescription("Request a private photo of this Kin").setDefaultMemberPermissions(null)
   .addStringOption(o=>o.setName("perspective").setDescription("Camera perspective (default: selfie)").addChoices(
     ...Object.keys(perspectives).map(value=>({name:value,value}))))
   .addStringOption(o=>o.setName("details").setDescription("Describe the image in your own words (sent to OpenAI)"))
-  .addStringOption(o=>o.setName("with").setDescription("Include one other Kin").addChoices(
+  .addStringOption(o=>o.setName("with").setDescription("Include yourself or one other Kin").addChoices(
+    {name:"Me",value:"me"},
     ...[...selfieRoster].filter(([id])=>id!==bot).map(([value,{name}])=>({name,value}))
       .sort((a,b)=>a.name.localeCompare(b.name))));
 
@@ -24,14 +33,21 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
   admins:ReadonlySet<string>) {
   const bot=i.client.user.id;
   const kin=selfieRoster.get(bot);
-  if (!["selfie","selfie-cost"].includes(i.commandName) || !kin || i.applicationId!==bot) return;
+  if (!["selfie","selfie-cost","selfie-profile"].includes(i.commandName) || !kin || i.applicationId!==bot) return;
+  const admin=admins.has(i.user.id) && !!i.memberPermissions?.has("Administrator");
   if (i.guildId!==server || i.channelId!==kin.channel || !i.appPermissions?.has("ViewChannel") ||
-      !admins.has(i.user.id) || !i.memberPermissions?.has("Administrator") || i.user.bot) {
+      (i.commandName==="selfie-cost" && !admin) || i.user.bot) {
     console.warn("[selfie]",bot,"authorization_denied");
-    await i.reply({content:"Use this Kin's approved channel with an allowlisted administrator account and bot channel access.",flags:MessageFlags.Ephemeral});
+    await i.reply({content:"Use this Kin's approved channel with bot channel access. Costs are administrator-only.",flags:MessageFlags.Ephemeral});
     return;
   }
   await i.deferReply({flags:MessageFlags.Ephemeral});
+  if(i.commandName==="selfie-profile"){
+    const content=await memberProfile(pool,i.user,i.inCachedGuild()?i.member.displayName:i.user.displayName,
+      i.options.getString("action",true)).catch(()=>"Profile update not confirmed. Please retry or contact your administrator.");
+    await i.editReply({content,allowedMentions:{parse:[]}});
+    return;
+  }
   if(i.commandName==="selfie-cost"){
     const content=await spendingReport(pool).catch(()=>"Accounting unavailable. No image requested.");
     await i.editReply({content,allowedMentions:{parse:[]}});
@@ -42,13 +58,14 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
     const db=await pool.connect();
     let file;
     try {
-      const other=i.options.getString("with");
-      if(other!==null && (other===bot || !selfieRoster.has(other)))
+      const selection=i.options.getString("with");
+      const other=selection==="me"?i.user.id:selection;
+      if(selection!=="me" && other!==null && (other===bot || !selfieRoster.has(other)))
         throw new ReservationDenied("Choose a different eligible Kin.");
       const revision=async(id:string)=>(await db.query(
         "SELECT revision FROM selfie_private.identities WHERE bot_id=$1",[id])).rows[0]?.revision??0;
       file=await generateSelfie({query:db.query.bind(db)},key,bot,{
-        kind:"explicit",bot,revision:await revision(bot),requestId:i.id,
+        kind:"explicit",bot,requester:i.user.id,admin,revision:await revision(bot),requestId:i.id,
         ...(other ? {companion:{bot:other,revision:await revision(other)}} : {}),
         perspective:(i.options.getString("perspective")??"selfie") as SelfieRequest["perspective"],
         details:i.options.getString("details")??undefined,
@@ -56,7 +73,9 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
     } finally { db.release(); }
     delivering=true;
     await i.editReply({files:[file],allowedMentions:{parse:[]}});
+    if(!admin) await finishDelivery(pool,i.id,true).catch(()=>console.warn("[selfie] delivered, allowance pending",i.id));
   } catch (error) {
+    if(delivering && !admin) await finishDelivery(pool,i.id,false).catch(()=>console.warn("[selfie] failed, allowance pending",i.id));
     const content=error instanceof ReservationDenied ? "No image requested. "+error.message
       : error instanceof ImageFailure ? error.message+" No automatic retry."
       : delivering ? "Image generated but Discord delivery was not confirmed. Check /selfie-cost before retrying."
@@ -105,14 +124,15 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
     const command=existing ? await guild.commands.edit(existing.id,definition)
       : await guild.commands.create(definition);
     const verified=await guild.commands.fetch(command.id,{force:true});
-    check(verified.applicationId===bot && verified.defaultMemberPermissions?.bitfield===0n);
+    check(verified.applicationId===bot && verified.defaultMemberPermissions===null);
     check(verified.options.length===3 && verified.options.every(o=>o.type===3 && !o.required));
     const partner=verified.options.find(o=>o.name==="with");
     const expected=new Map(selfieRoster);
     expected.delete(bot);
-    check(partner && "choices" in partner && partner.choices?.length===17);
+    check(partner && "choices" in partner && partner.choices?.length===18);
     for(const choice of partner.choices){
       const id=String(choice.value);
+      if(id==="me" && choice.name==="Me") continue;
       check(expected.get(id)?.name===choice.name && expected.delete(id));
     }
     check(expected.size===0);
@@ -120,12 +140,18 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
     check(details && !("choices" in details && details.choices?.length));
     const option=verified.options.find(o=>o.name==="perspective");
     check(option && "choices" in option && option.choices?.map(c=>c.value).join()===Object.keys(perspectives).join());
-    let costId:string|undefined;
+    let costId:string|undefined,profileId:string|undefined;
     client.on("interactionCreate",i=>{
-      if(i.isChatInputCommand() && (i.commandId===command.id || i.commandId===costId))
+      if(i.isChatInputCommand() && (i.commandId===command.id || i.commandId===costId || i.commandId===profileId))
         void handleSelfie(i,pool,key,admins).catch(()=>console.warn("[selfie] interaction failed"));
     });
-    console.info("[selfie] admin command verified",bot,kin.channel);
+    console.info("[selfie] command verified",bot,kin.channel);
+    try {
+      const profile=await guild.commands.create(profileCommand.toJSON());
+      check(profile.applicationId===bot && profile.defaultMemberPermissions===null);
+      profileId=profile.id;
+      console.info("[selfie] profile registered",bot);
+    } catch { console.warn("[selfie] profile unavailable",bot); }
     try {
       const cost=await guild.commands.create(costCommand.toJSON());
       check(cost.applicationId===bot && cost.defaultMemberPermissions?.bitfield===0n);

@@ -1,7 +1,6 @@
 import type {Database} from "../database";
 import {selfieRoster} from "./roster";
 
-export const pilotCents=200;
 export const settings={model:"gpt-image-2.6-sunburst",quality:"medium",size:"1024x1024"};
 type Details={text_tokens?:number;image_tokens?:number};
 export type Usage={input_tokens_details?:Details;output_tokens_details?:Details;
@@ -27,12 +26,11 @@ export function accounting(usage?:Usage) {
 }
 
 export async function spendingReport(db:Database) {
-  // The lifetime budget bounds this pilot to eight rows.
   const {rows}=await db.query(`SELECT r.bot_id,r.status,r.created_at,r.reserved_cents,
-    r.estimated_usd_micros,c.reserve_cents FROM selfie_private.control c
+    r.estimated_usd_micros,c.reserve_cents,c.lifetime_cents FROM selfie_private.control c
     LEFT JOIN selfie_private.requests r ON true WHERE c.singleton ORDER BY r.created_at DESC`);
   const requests=rows.filter(row=>row.bot_id);
-  const remaining=Math.max(0,pilotCents-requests.reduce((sum,r)=>sum+r.reserved_cents,0));
+  const remaining=Math.max(0,rows[0].lifetime_cents-requests.reduce((sum,r)=>sum+r.reserved_cents,0));
   const name=(id:string)=>selfieRoster.get(id)?.name??id;
   function estimate(items:typeof rows) {
     const priced=items.filter(r=>r.estimated_usd_micros!=null);

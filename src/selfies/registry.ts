@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { Database } from "../database";
+import {selfieRoster} from "./roster";
 
 export const slots = ["face", "body", "angle"] as const;
 export type Slot = typeof slots[number];
@@ -60,12 +61,61 @@ export async function readReference(db:Database,key:Buffer,bot:string,slot:Slot,
 
 export class ReferenceAdmin {
   constructor(private db:Database, private key:Buffer, private actor:string,
-    admins:ReadonlySet<string>, private bots:ReadonlySet<string>) {
+    admins:ReadonlySet<string>, private bots:ReadonlySet<string>, private members:ReadonlySet<string>=new Set()) {
     check(key.length===32 && snowflake.test(actor) && admins.has(actor),"Unauthorized");
   }
 
   private authorize(bot:string) {
-    check(typeof bot==="string" && snowflake.test(bot) && this.bots.has(bot),"Unknown bot");
+    check(typeof bot==="string" && snowflake.test(bot) && (this.bots.has(bot)||this.members.has(bot)),"Unknown bot");
+  }
+
+  async generationStatus(bot?:string) {
+    const ids=[...this.bots,...this.members].filter(id=>(selfieRoster.has(id)||this.members.has(id)) && (!bot || bot===id));
+    if(bot) check(ids.includes(bot),"Unknown bot");
+    const {rows}=await this.db.query(`
+      SELECT i.bot_id,i.revision,i.generation_revision,
+        ARRAY(SELECT slot FROM selfie_private.refs r WHERE r.bot_id=i.bot_id AND retired_at IS NULL) AS active
+      FROM selfie_private.identities i WHERE i.bot_id=ANY($1::text[])`,[ids]);
+    return ids.map(id=>{
+      const row=rows.find(r=>r.bot_id===id);
+      const active:string[]=row?.active??[];
+      return {id,revision:row?.revision??0,active,complete:active.includes("face") && active.includes("body"),
+        authorized:!!row && row.generation_revision===row.revision};
+    });
+  }
+
+  async approveGeneration(entries:{id:string;revision:number}[]) {
+    check(entries.length>0 && new Set(entries.map(e=>e.id)).size===entries.length);
+    for(const {id,revision} of entries){
+      this.authorize(id);
+      check(selfieRoster.has(id)||this.members.has(id),"Unknown bot");
+      check(Number.isSafeInteger(revision) && revision>0,"Stale revision");
+    }
+    return transaction(this.db,async()=>{
+      const proof=createHmac("sha256",this.key).update("selfie-registry-v1").digest("hex");
+      const bound=await this.db.query("SELECT singleton FROM selfie_private.control WHERE singleton AND key_check=$1",[proof]);
+      check(bound.rows.length===1,"Wrong storage key");
+      // Reference edits lock the same identity row. Never approve a newer revision.
+      for(const {id,revision} of [...entries].sort((a,b)=>a.id.localeCompare(b.id))){
+        const result=await this.db.query(`UPDATE selfie_private.identities SET generation_revision=revision
+          WHERE bot_id=$1 AND revision=$2 AND generation_revision IS NULL AND
+          (member_name IS NULL OR opted_in_at IS NOT NULL) AND
+          (SELECT count(*) FROM selfie_private.refs WHERE bot_id=$1 AND retired_at IS NULL AND slot IN ('face','body'))=2
+          RETURNING bot_id`,[id,revision]);
+        check(result.rows.length===1,"Reference set changed, incomplete or already authorized. Review and retry.");
+      }
+      return {approved:entries.length};
+    });
+  }
+
+  async revokeGeneration(id:string,revision:number) {
+    this.authorize(id);
+    const proof=createHmac("sha256",this.key).update("selfie-registry-v1").digest("hex");
+    const result=await this.db.query(`UPDATE selfie_private.identities SET generation_revision=NULL
+      WHERE bot_id=$1 AND revision=$2 AND generation_revision=revision AND
+      EXISTS(SELECT FROM selfie_private.control WHERE singleton AND key_check=$3) RETURNING bot_id`,[id,revision,proof]);
+    check(result.rows.length===1,"Stale revision");
+    return {revoked:true};
   }
 
   async list(bot:string) {
@@ -105,8 +155,8 @@ export class ReferenceAdmin {
       check(bound.rows.length===1,"Wrong storage key");
       await this.db.query("INSERT INTO selfie_private.identities(bot_id) VALUES($1) ON CONFLICT DO NOTHING",[bot]);
       const {rows:[current]}=await this.db.query(
-        "SELECT revision FROM selfie_private.identities WHERE bot_id=$1 FOR UPDATE",[bot]);
-      check(current.revision===expectedRevision,"Stale revision");
+        "SELECT revision FROM selfie_private.identities WHERE bot_id=$1 AND (member_name IS NULL OR opted_in_at IS NOT NULL) FOR UPDATE",[bot]);
+      check(current?.revision===expectedRevision,"Stale revision");
       const revision=expectedRevision+1;
       if (operation!=="describe") {
         const slot=input.slot;

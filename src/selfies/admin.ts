@@ -4,7 +4,7 @@ import {activityProfiles} from "../activities/manager";
 import {check,ReferenceAdmin} from "./registry";
 
 // Trusted operator CLI only. No Discord listener, bot tokens, web server or public URLs.
-export async function withReferenceAdmin<T>(run:(admin:ReferenceAdmin,bots:Set<string>)=>Promise<T>) {
+export async function withReferenceAdmin<T>(run:(admin:ReferenceAdmin,bots:Set<string>,members:Map<string,string>)=>Promise<T>) {
   const {SELFIE_ADMIN_DATABASE_URL:url,SELFIE_REFERENCE_KEY_FILE:keyPath,
     SELFIE_ADMIN_ID:actor,MEMORY_ADMIN_USER_IDS:allowed}=process.env;
   check(url && keyPath && actor && allowed);
@@ -20,8 +20,10 @@ export async function withReferenceAdmin<T>(run:(admin:ReferenceAdmin,bots:Set<s
     check(new Set(configured).size===configured.length);
     const {rows}=await db.query("SELECT bot_id FROM public.activity_rotation WHERE bot_id=ANY($1::text[])",[configured]);
     const bots=new Set<string>(rows.map(r=>r.bot_id));
-    const admin=new ReferenceAdmin({query:db.query.bind(db)},key,actor,admins,bots);
-    return await run(admin,bots);
+    const profiles=await db.query("SELECT bot_id,member_name FROM selfie_private.identities WHERE member_name IS NOT NULL AND opted_in_at IS NOT NULL");
+    const members=new Map<string,string>(profiles.rows.map(r=>[r.bot_id,r.member_name]));
+    const admin=new ReferenceAdmin({query:db.query.bind(db)},key,actor,admins,bots,new Set(members.keys()));
+    return await run(admin,bots,members);
   } finally { key.fill(0); await db.end(); }
 }
 

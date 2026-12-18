@@ -10,6 +10,48 @@ const {ReferenceAdmin}=require("../dist/selfies/registry");
 const {generateSelfie,reserve}=require("../dist/selfies/generation");
 const {accounting,spendingReport}=require("../dist/selfies/accounting");
 
+test("picker authorizes only confirmed complete revisions atomically",async t=>{
+  const db=new PGlite();
+  t.after(()=>db.close());
+  await db.exec(await readFile("migrations/selfies.sql","utf8"));
+  await db.exec(await readFile("migrations/selfie-community.sql","utf8"));
+  const bots=new Set(require("../dist/activities/manager").activityProfiles().map(p=>p.bot));
+  const roster=await require("../tools/reference-picker.cjs").roster(bots);
+  const actor="333333333333333333",key=randomBytes(32);
+  const admin=new ReferenceAdmin(db,key,actor,new Set([actor]),bots);
+  const vin="1549286701933789214",dante="1565179790552604762",adrian="1549569676244287598",excluded="1549465035066048722";
+  assert.equal(roster.length,18);
+  assert.equal((await admin.generationStatus()).length,18);
+  assert.ok(roster.some(r=>r.id===adrian)&&!roster.some(r=>r.id===excluded));
+  let n=0;
+  const save=async(bot,slot,expectedRevision,operation="upload")=>admin.change({
+    bot,slot,expectedRevision,operation,approved:true,
+    image:await sharp({create:{width:160,height:160,channels:3,background:{r:++n*15,g:20,b:30}}}).png().toBuffer()
+  });
+  const status=async id=>(await admin.generationStatus(id))[0];
+  for(const id of [vin,adrian,dante]){
+    await save(id,"face",0);
+    await assert.rejects(admin.approveGeneration([{id,revision:1}]),/incomplete/);
+    await save(id,"body",1);
+    assert.ok((await status(id)).complete);
+    await save(id,"angle",2);
+    assert.equal((await status(id)).authorized,false);
+  }
+  await assert.rejects(admin.approveGeneration([{id:excluded,revision:3}]),/Unknown bot/);
+  await admin.approveGeneration([{id:vin,revision:3}]);
+  const pending=(await admin.generationStatus()).filter(x=>x.complete&&!x.authorized);
+  assert.equal(pending.length,2);
+  await save(dante,"face",3,"replace");
+  await assert.rejects(admin.approveGeneration(pending),/changed/);
+  assert.equal((await status(adrian)).authorized,false);
+  await admin.approveGeneration([await status(adrian),await status(dante)]);
+  for(const id of [vin,adrian,dante])assert.equal((await status(id)).authorized,true);
+  await save(dante,"body",4,"replace");
+  assert.equal((await status(dante)).authorized,false);
+  assert.equal((await status(vin)).authorized,true);
+  assert.equal((await db.query("SELECT * FROM selfie_private.requests")).rows.length,0);
+});
+
 test("private Vincent command binds revision 3 and returns only the generated attachment",async t=>{
   const {handleSelfie}=require("../dist/selfies/discord");
   const id="1549286701933789214",admins=new Set(["admin"]),key=randomBytes(32);
@@ -21,15 +63,15 @@ test("private Vincent command binds revision 3 and returns only the generated at
     guildId:"1543388507756691548",channelId:"1575498734324818000",id:"123456789012345678",
     appPermissions:{has:()=>true},memberPermissions:{has:()=>true},options:{getString:()=>null},reply:async()=>{},deferReply:async p=>assert.equal(p.flags,64),
     editReply:async p=>{reply=p;}};
-  for(const patch of [{channelId:"other"},{user:{id:"other"}},{applicationId:"other"},{memberPermissions:null}])
+  for(const patch of [{channelId:"other"},{user:{id:"other",bot:true}},{applicationId:"other"},{commandName:"selfie-cost",memberPermissions:null}])
     await handleSelfie({...i,...patch},pool,key,admins);
   assert.equal(fake.mock.callCount(),0);
   await handleSelfie(i,pool,key,admins);
-  assert.deepEqual(fake.mock.calls[0].arguments[3],{bot:id,revision:3,requestId:i.id,
+  assert.deepEqual(fake.mock.calls[0].arguments[3],{bot:id,admin:true,requester:i.user.id,revision:3,requestId:i.id,
     kind:"explicit",perspective:"selfie",details:undefined});
   assert.ok(released);
   assert.deepEqual(reply.files,[file]);
-  pool.query=async()=>({rows:[{bot_id:id,created_at:new Date(),reserved_cents:25,reserve_cents:25,status:"complete"}]});
+  pool.query=async()=>({rows:[{bot_id:id,created_at:new Date(),reserved_cents:25,reserve_cents:25,lifetime_cents:200,status:"complete"}]});
   await handleSelfie({...i,commandName:"selfie-cost"},pool,key,admins);
   assert.match(reply.content,/usage_unavailable/);
   assert.match(reply.content,/\$1.75 · 7 attempts/);
@@ -53,7 +95,7 @@ test("three optional fields and exactly the other seventeen named Kins",()=>{
     const opts=selfieCommand(bot).toJSON().options;
     assert.deepEqual(opts.map(o=>o.name),["perspective","details","with"]);
     assert.deepEqual(new Map(opts[2].choices.map(c=>[c.value,c.name])),
-      new Map([...selfieRoster].filter(([id])=>id!==bot).map(([id,k])=>[id,k.name])));
+      new Map([...selfieRoster].filter(([id])=>id!==bot).map(([id,k])=>[id,k.name])).set("me","Me"));
   }
   const options=selfieCommand("1549286701933789214").toJSON().options;
   assert.ok(options.every(o=>o.type===3 && !o.required));
@@ -82,6 +124,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await db.exec(migration);
   await db.exec(await readFile("migrations/selfie-accounting.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-companion.sql","utf8"));
+  await db.exec(await readFile("migrations/selfie-community.sql","utf8"));
   const key=randomBytes(32),actor="333333333333333333",bot="111111111111111111",other="222222222222222222";
   const admin=(id=actor,secret=key)=>new ReferenceAdmin(db,secret,id,new Set([actor]),new Set([bot,other]));
   const tile=background=>sharp({create:{width:160,height:160,channels:3,background}})
@@ -118,7 +161,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await assert.rejects(admin(actor,randomBytes(32)).view(bot,"face",1));
   const retire={operation:"deactivate",bot,slot:"angle",expectedRevision:4};
   await assert.rejects(admin(actor,randomBytes(32)).change(retire));
-  const req={kind:"explicit",bot,revision:4,requestId:actor};
+  const req={requester:actor,admin:true,kind:"explicit",bot,revision:4,requestId:actor};
   const network=t.mock.method(global,"fetch",async()=>{throw Error("network forbidden");});
   await assert.rejects(reserve(db,req));
   // Only this disposable database is opened for accounting checks.
@@ -152,13 +195,13 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     const request={...req,bot:vincent,revision:3};
     const adrian="1549569676244287598";
     const empty={...request,bot:adrian,revision:0};
-    await assert.rejects(generateSelfie(db,key,adrian,empty),/Adrian: Face, Body, Secondary Angle/);
+    await assert.rejects(generateSelfie(db,key,adrian,empty),/Adrian: Face, Body/);
     const second=new ReferenceAdmin(db,key,actor,new Set([actor]),new Set([adrian]));
     await second.change({...input,bot:adrian,image:await tile("cyan")});
-    await assert.rejects(generateSelfie(db,key,adrian,{...empty,revision:1}),/Adrian: Body, Secondary Angle/);
+    await assert.rejects(generateSelfie(db,key,adrian,{...empty,revision:1}),/Adrian: Body/);
     await assert.rejects(generateSelfie(db,key,adrian,request));
     const pair={...request,requestId:"555555555555555555",companion:{bot:adrian,revision:3}};
-    await assert.rejects(generateSelfie(db,key,vincent,pair),/Adrian: Body, Secondary Angle/);
+    await assert.rejects(generateSelfie(db,key,vincent,pair),/Adrian: Body/);
     for(const [index,slot] of ["body","angle"].entries())
       await second.change({...input,bot:adrian,slot,expectedRevision:index+1,image:await tile(["lime","brown"][index])});
     await assert.rejects(generateSelfie(db,key,vincent,pair),/Adrian.*not approved/);
@@ -194,7 +237,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
       const images=options.body.getAll("image[]");
       assert.equal(images.length,6);
       assert.equal(options.body.get("n"),"1");
-      assert.match(options.body.get("prompt"),/1–3 only: Vincent.*4–6 only: Adrian/s);
+      assert.match(options.body.get("prompt"),/1–3 only .*Vincent.*4–6 only .*Adrian/s);
       for(const [i,slot] of ["face","body","angle"].entries()){
         assert.deepEqual(Buffer.from(await images[i].arrayBuffer()),await reopened.view(vincent,slot,i+1));
         assert.deepEqual(Buffer.from(await images[3+i].arrayBuffer()),await second.view(adrian,slot,i+1));
@@ -204,6 +247,46 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     });
     await generateSelfie(db,key,vincent,pair);
     assert.match(await spendingReport(db),/\$1.25 · 5 attempts/);
+    const {memberProfile,finishDelivery}=require("../dist/selfies/members");
+    const user={id:"777777777777777777",bot:false,displayName:"Test"};
+    const photo={...request,admin:false,requester:user.id,requestId:"888888888888888888",companion:{bot:user.id,revision:2}};
+    await assert.rejects(reserve(db,photo),/not enabled/);
+    await db.exec("UPDATE selfie_private.control SET community_enabled=true");
+    await assert.rejects(reserve(db,photo),/opt in/);
+    for(const name of ["Test","Changed"]) await memberProfile(db,user,name,"register");
+    assert.deepEqual((await db.query("SELECT member_name FROM selfie_private.identities WHERE member_name IS NOT NULL")).rows,[{member_name:"Changed"}]);
+    const manager=new ReferenceAdmin(db,key,actor,new Set([actor]),new Set(),new Set([user.id]));
+    await assert.rejects(reserve(db,photo),/upload/);
+    for(const [n,slot] of ["face","body"].entries())
+      await manager.change({...input,bot:user.id,slot,expectedRevision:n,image:await tile(["#385792","#878211"][n])});
+    await assert.rejects(reserve(db,photo),/approve/);
+    const entries=[{id:user.id,revision:2}];
+    await manager.approveGeneration(entries);
+    await manager.revokeGeneration(user.id,2);
+    await assert.rejects(reserve(db,photo),/approve/);
+    await manager.approveGeneration(entries);
+    network.mock.mockImplementation(async()=>({ok:false,status:429,json:async()=>({})}));
+    await assert.rejects(generateSelfie(db,key,vincent,photo),/429/);
+    photo.requestId="888888888888888889";
+    network.mock.mockImplementation(async(_,options)=>{
+      const files=options.body.getAll("image[]");
+      assert.equal(files.length,5);
+      assert.match(options.body.get("prompt"),/4–5 only .*requesting member/);
+      assert.deepEqual(Buffer.from(await files[3].arrayBuffer()),await manager.view(user.id,"face",1));
+      return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}]})};
+    });
+    await generateSelfie(db,key,vincent,photo);
+    const next={...photo,bot:adrian,companion:undefined,requestId:"888888888888888890"};
+    await assert.rejects(reserve(db,next),/still pending/);
+    await finishDelivery(db,photo.requestId,true);
+    await assert.rejects(reserve(db,next),/midnight/);
+    await db.exec(`UPDATE selfie_private.requests SET delivered_at=
+      (date_trunc('day',now() AT TIME ZONE 'America/Chicago') - interval '1 second') AT TIME ZONE 'America/Chicago'
+      WHERE delivered_at IS NOT NULL`);
+    await reserve(db,next);
+    await finishDelivery(db,next.requestId,false);
+    await memberProfile(db,user,"Changed","withdraw");
+    await assert.rejects(reserve(db,photo),/opt in/);
     assert.equal(accounting({output_tokens:824}).micros,null);
     assert.equal(accounting({input_tokens_details:{text_tokens:100,image_tokens:4000},
       output_tokens_details:{image_tokens:824,text_tokens:0}}).micros,57220);
