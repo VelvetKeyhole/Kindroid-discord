@@ -120,6 +120,7 @@ test("private Vincent command binds revision 3 and returns only the generated at
   assert.equal(deliveries.at(-1),true);
   const profile={user,commandName:"selfie-profile",inCachedGuild:()=>false,options:options({action:"acknowledge"})};
   let confirmed=false;
+  pool.query=async()=>({rows:[{registered:false,published:false,community:false}]});
   await run({...profile,editReply:async p=>{
     if(!p.components.length)return;
     assert.match(p.content,/private.*publicly.*mistakes.*rejected.*Withdraw/);
@@ -130,6 +131,18 @@ test("private Vincent command binds revision 3 and returns only the generated at
     }};
   }});
   assert.ok(confirmed);
+  const review={...profile,options:options({action:"register"})};
+  pool.query=async()=>({rows:[{registered:true,published:true,community:true}]});
+  await run(review);
+  assert.match(reply.content,/Already registered/);
+  assert.equal(reply.components,undefined);
+  pool.query=async()=>({rows:[{registered:true,published:true,community:false}]});
+  await run({...review,editReply:async p=>{
+    if(!p.components.length)return;
+    assert.match(p.content,/existing profile.*Other registered community members/);
+    assert.equal(p.components[0].components[0].data.label,"Allow community photos");
+    return {awaitMessageComponent:async()=>({deferUpdate:async()=>{}})};
+  }});
   const cmd={commandName:"selfie-grant",options:{getUser:()=>user,getMember:()=>user,getInteger:()=>null}};
   let writes=0;
   pool.connect=async()=>({release(){},query:async(sql,args)=>{
@@ -392,7 +405,11 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await guestAdmin.approveGeneration([{id:guest.id,revision:2}]);
     await db.query("UPDATE selfie_private.identities SET community_consent_at=NULL WHERE bot_id=$1",[guest.id]);
     await assert.rejects(reserve(db,mixed),/unavailable/);
-    await memberProfile(db,guest,"Alice","register");
+    const {profileConsent}=require("../dist/selfies/members");
+    assert.equal((await profileConsent(db,guest.id)).community,false);
+    await memberProfile(db,guest,"Alice","extend");
+    assert.deepEqual(await profileConsent(db,guest.id),{registered:true,community:true,published:true});
+    assert.equal((await guestAdmin.generationStatus(guest.id))[0].authorized,true);
     const matches=choices(vincent,"alice",await communityMembers(db,user.id,false),[]);
     assert.equal(matches[0].value,"member:"+guest.id);
     assert.equal(choices(vincent,"alice",await communityMembers(db,user.id,false),[matches[0].value]).length,0);
@@ -412,6 +429,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     assert.equal(Number((await allowance(db,user.id)).remaining),1);
     assert.equal(Number((await allowance(db,guest.id)).remaining),1);
     await memberProfile(db,guest,"Alice","withdraw");
+    await assert.rejects(memberProfile(db,guest,"Alice","extend"));
     assert.equal((await communityMembers(db,user.id,false)).length,0);
     await assert.rejects(reserve(db,mixed),/unavailable/);
     await db.exec("UPDATE selfie_private.grants SET grant_day=grant_day-1");

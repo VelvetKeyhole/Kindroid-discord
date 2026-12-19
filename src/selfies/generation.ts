@@ -116,7 +116,7 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
       const {bot,revision}=subject;
       const member=subject!==req && !selfieRoster.has(bot);
       if(member && bot!==req.requester && !(await communityMembers(db,req.requester,req.admin,bot)).length)
-        throw new ReservationDenied("That member is unavailable. Both members must confirm /selfie-profile → Register and the selected person needs approved references.");
+        throw new ReservationDenied("That member is unavailable. Check your status in /selfie-profile → Register or review my profile. The selected person needs community consent and approved references.");
       const name=selfieRoster.get(bot)?.name??"your profile";
       const {rows:[state]}=await db.query(`
       SELECT EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND member_name IS NOT NULL

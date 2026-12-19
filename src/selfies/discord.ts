@@ -8,12 +8,12 @@ import type {Pool} from "pg";
 import {generateSelfie, ImageFailure, perspectives, ReservationDenied, SelfieRequest} from "./generation";
 import {spendingReport} from "./accounting";
 
-import {memberProfile,finishDelivery,grant,communityMembers} from "./members";
+import {profileConsent,memberProfile,finishDelivery,grant,communityMembers} from "./members";
 
 const profileCommand=new SlashCommandBuilder().setName("selfie-profile")
   .setDescription("Manage your own private reference photos for requested images")
   .addStringOption(o=>o.setName("action").setDescription("Your consent").setRequired(true).addChoices(
-    {name:"Register or confirm community photo participation",value:"register"},
+    {name:"Register or review my profile",value:"register"},
     {name:"Acknowledge public photos (no change to references)",value:"acknowledge"},
     {name:"Withdraw permission for future use",value:"withdraw"}));
 
@@ -46,11 +46,10 @@ export const selfieCommand = (bot:string) => {
 };
 
 const posting=["ViewChannel","SendMessages","AttachFiles"] as const;
-const disclosure="Your reference files stay private and are used with OpenAI for approved requests. "+
-  "Registration lets other registered community members and admins select you by name and use your approved likeness in their OpenAI photos. Admins may choose private delivery. "+
-  "Successful member images are posted publicly in the approved channel where you request them. "+
-  "AI images may contain mistakes or be rejected by the provider. "+
-  "Use /selfie-profile → Withdraw to stop future use of your likeness. Existing public posts remain visible.";
+const publicNotice="Original reference files stay private. Finished photos requested by regular members are posted publicly in the approved channel. "+
+  "Admins may choose private delivery. AI images may contain mistakes or be rejected. "+
+  "Use /selfie-profile → Withdraw to stop future use of your likeness. Existing posts remain visible.";
+const communityNotice="Other registered community members and administrators can select you by name and use your approved references with OpenAI for group photos without asking you each time. ";
 
 export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key:Buffer,
   admins:ReadonlySet<string>) {
@@ -85,11 +84,25 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
   if(i.commandName==="selfie-profile"){
     const action=i.options.getString("action",true);
     const update=(value:string)=>memberProfile(pool,i.user,i.inCachedGuild()?i.member.displayName:i.user.displayName,value);
+    let operation=action;
     if(action!=="withdraw"){
+      const state=await profileConsent(pool,i.user.id).catch(()=>null);
+      if(!state){
+        await i.editReply({content:"Could not check your profile. Please try again."});
+        return;
+      }
       const register=action==="register";
+      if(register?state.community:state.published){
+        await i.editReply({content:register?"Already registered for personal and community photos. No further consent is needed.":"Public visibility already acknowledged."});
+        return;
+      }
+      if(register && state.registered) operation="extend";
+      const intro=operation==="extend"?"Your existing profile and reference approvals stay unchanged. "+communityNotice
+        : register?"I agree to private storage and use of my approved references with OpenAI for my own photos. "+communityNotice
+        : "This only acknowledges public delivery. It does not authorize other people to use your likeness. ";
       const button=new ButtonBuilder().setCustomId(i.id).setStyle(ButtonStyle.Primary)
-        .setLabel(register?"Agree to storage, OpenAI and community photos":"I acknowledge public photos");
-      const message=await i.editReply({content:disclosure+(register?"":" This only acknowledges public output."),
+        .setLabel(operation==="extend"?"Allow community photos":register?"Agree to personal and community photos":"I acknowledge public photos");
+      const message=await i.editReply({content:intro+publicNotice,
         components:[new ActionRowBuilder<ButtonBuilder>().addComponents(button)]});
       const click=await message.awaitMessageComponent({componentType:ComponentType.Button,time:120000,
         filter:b=>b.user.id===i.user.id && b.customId===i.id}).catch(()=>null);
@@ -99,10 +112,7 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
       }
       await click.deferUpdate();
     }
-    const content=await (async()=>{
-      if(action==="register") await update("acknowledge");
-      return update(action);
-    })().catch(()=>"Profile update not confirmed. Please retry or contact your administrator.");
+    const content=await update(operation).catch(()=>"Profile update not confirmed. Please retry or contact your administrator.");
     await i.editReply({content,components:[],allowedMentions:{parse:[]}});
     return;
   }
