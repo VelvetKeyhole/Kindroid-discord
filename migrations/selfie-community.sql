@@ -11,6 +11,4 @@ ALTER TABLE selfie_private.requests
   ADD COLUMN IF NOT EXISTS delivered_at timestamptz;
 CREATE UNIQUE INDEX IF NOT EXISTS selfie_member_pending ON selfie_private.requests(allowance_user)
   WHERE delivery_pending;
-CREATE UNIQUE INDEX IF NOT EXISTS selfie_member_day ON selfie_private.requests
-  (allowance_user, ((delivered_at AT TIME ZONE 'America/Chicago')::date))
-  WHERE delivered_at IS NOT NULL AND allowance_user IS NOT NULL;
+-- The daily allowance is checked under the shared reservation lock (see selfie-credits.sql).

@@ -130,6 +130,14 @@ test("private Vincent command binds revision 3 and returns only the generated at
     }};
   }});
   assert.ok(confirmed);
+  const cmd={commandName:"selfie-grant",options:{getUser:()=>user,getMember:()=>user,getInteger:()=>null}};
+  let writes=0;
+  pool.connect=async()=>({release(){},query:async(sql,args)=>{
+    if(sql.includes("INSERT INTO selfie_private.grants")){writes++;assert.equal(args[3],1);}
+    return {rows:[{remaining:2}]};
+  }});
+  await run({...cmd,user});assert.equal(writes,0);
+  await run(cmd);assert.equal(writes,1);assert.match(reply.content,/2 remaining/);
 });
 
 test("six optional fields and exactly the other seventeen named Kins",()=>{
@@ -139,7 +147,9 @@ test("six optional fields and exactly the other seventeen named Kins",()=>{
   for(const bot of selfieRoster.keys()){
     const opts=selfieCommand(bot).toJSON().options;
     assert.deepEqual(opts.map(o=>o.name),["perspective","details","with","with2","with3","visibility"]);
-    for(const option of opts.slice(2,5)) assert.deepEqual(new Map(option.choices.map(c=>[c.value,c.name])),
+    for(const option of opts.slice(2,5)) assert.ok(option.autocomplete&&!option.choices);
+    const {choices}=require("../dist/selfies/discord");
+    assert.deepEqual(new Map(choices(bot,"",[],[]).map(c=>[c.value,c.name])),
       new Map([...selfieRoster].filter(([id])=>id!==bot).map(([id,k])=>[id,k.name])).set("me","Me"));
   }
   const options=selfieCommand("1549286701933789214").toJSON().options;
@@ -172,6 +182,8 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await db.exec(await readFile("migrations/selfie-groups.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-public.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-community.sql","utf8"));
+  await db.exec("CREATE UNIQUE INDEX selfie_member_day ON selfie_private.requests(allowance_user)");
+  await db.exec(await readFile("migrations/selfie-credits.sql","utf8"));
   const key=randomBytes(32),actor="333333333333333333",bot="111111111111111111",other="222222222222222222";
   const admin=(id=actor,secret=key)=>new ReferenceAdmin(db,secret,id,new Set([actor]),new Set([bot,other]));
   const tile=background=>sharp({create:{width:160,height:160,channels:3,background}})
@@ -360,6 +372,51 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await assert.rejects(reserve(db,next),/still pending/);
     await finishDelivery(db,photo.requestId,true);
     await assert.rejects(reserve(db,next),/midnight/);
+    const {allowance,grant,communityMembers}=require("../dist/selfies/members");
+    const {choices}=require("../dist/selfies/discord");
+    assert.equal(Number((await grant(db,"one",actor,user.id,2)).remaining),2);
+    assert.equal((await grant(db,"one",actor,user.id,2)).added,false);
+    await db.exec("UPDATE selfie_private.control SET lifetime_cents=4500");
+    await reserve(db,next);
+    await assert.rejects(reserve(db,{...photo,requestId:"888888888888888891"}),/still pending/);
+    await db.query("UPDATE selfie_private.requests SET status='complete' WHERE request_id=$1",[next.requestId]);
+    await finishDelivery(db,next.requestId,false);
+    assert.equal(Number((await allowance(db,user.id)).remaining),2);
+    const guest={...user,id:"777777777777777778"};
+    await memberProfile(db,guest,"Alice","register");
+    const guestAdmin=new ReferenceAdmin(db,key,actor,new Set([actor]),new Set(),new Set([guest.id]));
+    for(const [n,slot] of ["face","body"].entries())
+      await guestAdmin.change({...input,bot:guest.id,slot,expectedRevision:n,image:await tile(["#232323","#abcdef"][n])});
+    const mixed={...photo,requestId:"888888888888888892",companions:[photo.companions[0],{bot:guest.id,revision:2},pair.companions[0]]};
+    await assert.rejects(reserve(db,mixed),/unavailable/);
+    await guestAdmin.approveGeneration([{id:guest.id,revision:2}]);
+    await db.query("UPDATE selfie_private.identities SET community_consent_at=NULL WHERE bot_id=$1",[guest.id]);
+    await assert.rejects(reserve(db,mixed),/unavailable/);
+    await memberProfile(db,guest,"Alice","register");
+    const matches=choices(vincent,"alice",await communityMembers(db,user.id,false),[]);
+    assert.equal(matches[0].value,"member:"+guest.id);
+    assert.equal(choices(vincent,"alice",await communityMembers(db,user.id,false),[matches[0].value]).length,0);
+    await assert.rejects(reserve(db,{...mixed,companions:[mixed.companions[1],mixed.companions[1]]}),/different/);
+    network.mock.mockImplementation(async()=>({ok:false,status:429,json:async()=>({})}));
+    await assert.rejects(generateSelfie(db,key,vincent,mixed),/429/);
+    assert.equal(Number((await allowance(db,user.id)).remaining),2);
+    mixed.requestId="888888888888888893";
+    network.mock.mockImplementation(async(_,opts)=>{
+      const files=opts.body.getAll("image[]");
+      assert.equal(files.length,10);
+      assert.deepEqual(Buffer.from(await files[5].arrayBuffer()),await guestAdmin.view(guest.id,"face",1));
+      return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}]})};
+    });
+    await generateSelfie(db,key,vincent,mixed);
+    await finishDelivery(db,mixed.requestId,true);
+    assert.equal(Number((await allowance(db,user.id)).remaining),1);
+    assert.equal(Number((await allowance(db,guest.id)).remaining),1);
+    await memberProfile(db,guest,"Alice","withdraw");
+    assert.equal((await communityMembers(db,user.id,false)).length,0);
+    await assert.rejects(reserve(db,mixed),/unavailable/);
+    await db.exec("UPDATE selfie_private.grants SET grant_day=grant_day-1");
+    await assert.rejects(reserve(db,photo),/midnight/);
+    next.requestId="888888888888888894";
     await db.exec(`UPDATE selfie_private.requests SET delivered_at=
       (date_trunc('day',now() AT TIME ZONE 'America/Chicago') - interval '1 second') AT TIME ZONE 'America/Chicago'
       WHERE delivered_at IS NOT NULL`);

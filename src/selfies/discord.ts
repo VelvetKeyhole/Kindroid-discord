@@ -8,18 +8,32 @@ import type {Pool} from "pg";
 import {generateSelfie, ImageFailure, perspectives, ReservationDenied, SelfieRequest} from "./generation";
 import {spendingReport} from "./accounting";
 
-import {memberProfile,finishDelivery} from "./members";
+import {memberProfile,finishDelivery,grant,communityMembers} from "./members";
 
 const profileCommand=new SlashCommandBuilder().setName("selfie-profile")
   .setDescription("Manage your own private reference photos for requested images")
   .addStringOption(o=>o.setName("action").setDescription("Your consent").setRequired(true).addChoices(
-    {name:"Register my likeness and review public photo consent",value:"register"},
+    {name:"Register or confirm community photo participation",value:"register"},
     {name:"Acknowledge public photos (no change to references)",value:"acknowledge"},
     {name:"Withdraw permission for future use",value:"withdraw"}));
 
 const server="1543388507756691548";
 const costCommand=new SlashCommandBuilder().setName("selfie-cost")
   .setDescription("View private pilot estimates and remaining reservations").setDefaultMemberPermissions(0);
+const grantCommand=new SlashCommandBuilder().setName("selfie-grant")
+  .setDescription("Grant extra photos for today (Chicago time)").setDefaultMemberPermissions(0)
+  .addUserOption(o=>o.setName("member").setDescription("Recipient").setRequired(true))
+  .addIntegerOption(o=>o.setName("amount").setDescription("Extra successful photos (default 1)").setMinValue(1).setMaxValue(2147483647));
+
+export function choices(bot:string,query:string,members:{bot_id:string;member_name:string}[],selected:string[]){
+  const items=[{name:"Me",value:"me"},
+    ...[...selfieRoster].filter(([id])=>id!==bot).map(([value,{name}])=>({name,value})),
+    ...members.map(m=>({name:"Member: "+m.member_name.replace(/[\p{Cc}\p{Cf}]/gu,"").slice(0,64)+" · "+m.bot_id.slice(-6),
+      value:"member:"+m.bot_id}))];
+  const clean=(s:string)=>s.normalize("NFD").replace(/\p{M}/gu,"").toLowerCase();
+  return items.filter(c=>!selected.includes(c.value)&&clean(c.name).includes(clean(query))).slice(0,25);
+}
+
 const selections=["with","with2","with3"];
 export const selfieCommand = (bot:string) => {
   const command=new SlashCommandBuilder().setName("selfie")
@@ -27,15 +41,13 @@ export const selfieCommand = (bot:string) => {
   .addStringOption(o=>o.setName("perspective").setDescription("Camera perspective (default: selfie)").addChoices(
     ...Object.keys(perspectives).map(value=>({name:value,value}))))
   .addStringOption(o=>o.setName("details").setDescription("Describe the image in your own words (sent to OpenAI)"));
-  for(const name of selections) command.addStringOption(o=>o.setName(name).setDescription("Include yourself or another Kin. Choose each person once.").addChoices(
-    {name:"Me",value:"me"},
-    ...[...selfieRoster].filter(([id])=>id!==bot).map(([value,{name}])=>({name,value}))
-      .sort((a,b)=>a.name.localeCompare(b.name))));
+  for(const name of selections) command.addStringOption(o=>o.setName(name).setDescription("Search for a Kin, Me or a registered member").setAutocomplete(true));
   return command.addStringOption(o=>o.setName("visibility").setDescription("Administrator only. Default private for admins. Member photos are always public.").setAutocomplete(true));
 };
 
 const posting=["ViewChannel","SendMessages","AttachFiles"] as const;
 const disclosure="Your reference files stay private and are used with OpenAI for approved requests. "+
+  "Registration lets other registered community members and admins select you by name and use your approved likeness in their OpenAI photos. Admins may choose private delivery. "+
   "Successful member images are posted publicly in the approved channel where you request them. "+
   "AI images may contain mistakes or be rejected by the provider. "+
   "Use /selfie-profile → Withdraw to stop future use of your likeness. Existing public posts remain visible.";
@@ -44,22 +56,39 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
   admins:ReadonlySet<string>) {
   const bot=i.client.user.id;
   const kin=selfieRoster.get(bot);
-  if (!["selfie","selfie-cost","selfie-profile"].includes(i.commandName) || !kin || i.applicationId!==bot) return;
+  if (!["selfie","selfie-cost","selfie-profile","selfie-grant"].includes(i.commandName) || !kin || i.applicationId!==bot) return;
   const admin=admins.has(i.user.id) && !!i.memberPermissions?.has("Administrator");
   if (i.guildId!==server || i.channelId!==kin.channel || !i.appPermissions?.has("ViewChannel") ||
-      (i.commandName==="selfie-cost" && !admin) || i.user.bot) {
+      (["selfie-cost","selfie-grant"].includes(i.commandName) && !admin) || i.user.bot) {
     console.warn("[selfie]",bot,"authorization_denied");
     await i.reply({content:"Use this Kin's approved channel with bot channel access. Costs are administrator-only.",flags:MessageFlags.Ephemeral});
     return;
   }
   await i.deferReply({flags:MessageFlags.Ephemeral});
+  if(i.commandName==="selfie-grant"){
+    const target=i.options.getUser("member",true);
+    const amount=i.options.getInteger("amount")??1;
+    let content="Choose a human member of this server.";
+    if(!target.bot && i.options.getMember("member")){
+      try {
+        const db=await pool.connect();
+        try {
+          const day=await grant({query:db.query.bind(db)},i.id,i.user.id,target.id,amount);
+          content=(day.added?"Granted "+amount:"Already processed")+" for <@"+target.id+">. "+
+            day.remaining+" remaining today (Chicago time)."+(day.pending?" One photo is pending.":"");
+        } finally { db.release(); }
+      } catch {content="Grant not confirmed. Check the grant log before retrying.";}
+    }
+    await i.editReply({content,allowedMentions:{parse:[]}});
+    return;
+  }
   if(i.commandName==="selfie-profile"){
     const action=i.options.getString("action",true);
     const update=(value:string)=>memberProfile(pool,i.user,i.inCachedGuild()?i.member.displayName:i.user.displayName,value);
     if(action!=="withdraw"){
       const register=action==="register";
       const button=new ButtonBuilder().setCustomId(i.id).setStyle(ButtonStyle.Primary)
-        .setLabel(register?"Agree to storage, OpenAI use and public photos":"I acknowledge public photos");
+        .setLabel(register?"Agree to storage, OpenAI and community photos":"I acknowledge public photos");
       const message=await i.editReply({content:disclosure+(register?"":" This only acknowledges public output."),
         components:[new ActionRowBuilder<ButtonBuilder>().addComponents(button)]});
       const click=await message.awaitMessageComponent({componentType:ComponentType.Button,time:120000,
@@ -100,8 +129,10 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
       for(const field of selections){
         const value=i.options.getString(field);
         if(value===null) continue;
-        if(value!=="me" && !selfieRoster.has(value)) throw new ReservationDenied("Choose an eligible Kin or Me.");
-        const id=value==="me"?i.user.id:value;
+        const member=/^member:([1-9]\d{16,19})$/.exec(value)?.[1];
+        if(value!=="me" && !selfieRoster.has(value) && (!member || member===i.user.id || selfieRoster.has(member)))
+          throw new ReservationDenied("Choose an eligible person from the search results.");
+        const id=value==="me"?i.user.id:member??value;
         if(ids.has(id)) throw new ReservationDenied("Each person can appear only once, including Me and the primary Kin.");
         ids.add(id);
       }
@@ -185,30 +216,40 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
     check(visibility && "autocomplete" in visibility && visibility.autocomplete);
     for(const name of selections){
       const partner=verified.options.find(o=>o.name===name);
-      const expected=new Map(selfieRoster);
-      expected.delete(bot);
-      check(partner && "choices" in partner && partner.choices?.length===18);
-      for(const choice of partner.choices){
-        const id=String(choice.value);
-        if(id==="me" && choice.name==="Me") continue;
-        check(expected.get(id)?.name===choice.name && expected.delete(id));
-      }
-      check(expected.size===0);
+      check(partner && "autocomplete" in partner && partner.autocomplete);
     }
     const details=verified.options.find(o=>o.name==="details");
     check(details && !("choices" in details && details.choices?.length));
     const option=verified.options.find(o=>o.name==="perspective");
     check(option && "choices" in option && option.choices?.map(c=>c.value).join()===Object.keys(perspectives).join());
-    let costId:string|undefined,profileId:string|undefined;
+    let grantId:string|undefined,costId:string|undefined,profileId:string|undefined;
     client.on("interactionCreate",i=>{
       if(i.isAutocomplete() && i.commandId===command.id){
-        const admin=admins.has(i.user.id) && i.memberPermissions?.has("Administrator");
-        void i.respond(admin?[{name:"Private",value:"private"},{name:"Public",value:"public"}]:[]).catch(()=>{});
+        const admin=admins.has(i.user.id) && !!i.memberPermissions?.has("Administrator");
+        const field=i.options.getFocused(true);
+        if(i.guildId!==server || i.channelId!==kin.channel || i.user.bot || !i.appPermissions?.has("ViewChannel")){
+          void i.respond([]).catch(()=>{});
+        } else if(field.name==="visibility"){
+          void i.respond(admin?[{name:"Private",value:"private"},{name:"Public",value:"public"}]:[]).catch(()=>{});
+        } else if(selections.includes(field.name)){
+          const selected=selections.filter(n=>n!==field.name).map(n=>i.options.getString(n)??"");
+          void communityMembers(pool,i.user.id,admin).catch(()=>[]).then(rows=>{
+            const members=rows.map(m=>({...m,member_name:guild.members.cache.get(m.bot_id)?.displayName??m.member_name}));
+            return i.respond(choices(bot,String(field.value),members,selected));
+          }).catch(()=>{});
+        }
       }
-      if(i.isChatInputCommand() && (i.commandId===command.id || i.commandId===costId || i.commandId===profileId))
+      if(i.isChatInputCommand() && (i.commandId===command.id || i.commandId===costId || i.commandId===grantId || i.commandId===profileId))
         void handleSelfie(i,pool,key,admins).catch(()=>console.warn("[selfie] interaction failed"));
     });
-    console.info("[selfie] command verified",bot,kin.channel,"group4");
+    console.info("[selfie] command verified",bot,kin.channel,"search");
+    try {
+      const issued=await guild.commands.create(grantCommand.toJSON());
+      check(issued.applicationId===bot && issued.defaultMemberPermissions?.bitfield===0n &&
+        issued.options[0]?.type===6 && issued.options[1]?.type===4);
+      grantId=issued.id;
+      console.info("[selfie] grant registered",bot);
+    } catch { console.warn("[selfie] grant unavailable",bot); }
     try {
       const profile=await guild.commands.create(profileCommand.toJSON());
       check(profile.applicationId===bot && profile.defaultMemberPermissions===null);

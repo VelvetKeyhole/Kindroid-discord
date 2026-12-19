@@ -1,4 +1,5 @@
 import {accounting,settings,Usage} from "./accounting";
+import {allowance,communityMembers} from "./members";
 import {selfieRoster} from "./roster";
 import type {Database} from "../database";
 import {check,readReference,slots,transaction} from "./registry";
@@ -28,7 +29,7 @@ function participants(req:SelfieRequest) {
   const people=[req,...(req.companions??[])];
   if(people.length>4 || new Set(people.map(p=>p.bot)).size!==people.length)
     throw new ReservationDenied("Select up to four different people, including the primary Kin. Choose Me only once.");
-  for(const person of people.slice(1)) check(selfieRoster.has(person.bot) || person.bot===req.requester);
+  for(const person of people.slice(1)) check(/^[1-9]\d{16,19}$/.test(person.bot));
   return people;
 }
 
@@ -44,7 +45,7 @@ export function photoPrompt(req:SelfieRequest,profile:Profile,others:Profile[]=[
       const end=start+counts[i]-1;
       const refs=`Images ${start}–${end} only (face, body${counts[i]===3?", secondary angle":""})`;
       start=end+1;
-      const name=selfieRoster.get(subjects[i].bot)?.name??"the requesting member (Me)";
+      const name=selfieRoster.get(subjects[i].bot)?.name??(subjects[i].bot===req.requester?"the requesting member (Me)":`community member in selection ${i}`);
       return `${refs}: ${name} (${i===0?"primary subject, ":""}${placements[subjects.length][i]}). ${p.appearance} ${p.features}`;
     })
   ] : ["Prioritize image one for facial identity. Use image two for body proportions."+(counts[0]===3?" Use image three for facial angles.":"")];
@@ -105,21 +106,17 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
     check(/^[1-9]\d{16,19}$/.test(req.requester));
     if(!req.admin){
       if(!control.community_enabled) throw new ReservationDenied("Community images are not enabled yet. You can register with /selfie-profile.");
-      const {rows:[day]}=await db.query(`SELECT
-        EXISTS(SELECT FROM selfie_private.public_output_consent WHERE user_id=$1) acknowledged,
-        bool_or(delivery_pending) pending,
-        bool_or((delivered_at AT TIME ZONE 'America/Chicago')::date =
-          (clock_timestamp() AT TIME ZONE 'America/Chicago')::date) used
-        FROM selfie_private.requests WHERE allowance_user=$1`,[req.requester]);
+      const day=await allowance(db,req.requester);
       if(!day.acknowledged) throw new ReservationDenied("Use /selfie-profile → Acknowledge public photos before requesting a public image.");
       if(day.pending) throw new ReservationDenied("Your previous photo is still pending.");
-      if(day.used) throw new ReservationDenied("You've received today's photo. Come back after midnight Chicago time.");
+      if(Number(day.remaining)<=0) throw new ReservationDenied("You've used today's photos. Come back after midnight Chicago time.");
     }
     const sets:string[][]=[];
     for(const subject of participants(req)){
       const {bot,revision}=subject;
       const member=subject!==req && !selfieRoster.has(bot);
-      if(member) check(bot===req.requester);
+      if(member && bot!==req.requester && !(await communityMembers(db,req.requester,req.admin,bot)).length)
+        throw new ReservationDenied("That member is unavailable. Both members must confirm /selfie-profile → Register and the selected person needs approved references.");
       const name=selfieRoster.get(bot)?.name??"your profile";
       const {rows:[state]}=await db.query(`
       SELECT EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND member_name IS NOT NULL
@@ -162,7 +159,10 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
   });
 }
 
-async function approved(db:Database,req:Subject,admin:boolean) {
+async function approved(db:Database,req:Subject,request:SelfieRequest) {
+  const {admin,requester}=request;
+  if(!selfieRoster.has(req.bot) && req.bot!==requester)
+    check((await communityMembers(db,requester,admin,req.bot)).length===1);
   const {rows}=await db.query<{appearance:string;features:string}>(`SELECT appearance,features FROM selfie_private.identities, selfie_private.control
     WHERE singleton AND NOT paused AND ($3 OR community_enabled) AND (member_name IS NULL OR opted_in_at IS NOT NULL) AND bot_id=$1 AND revision=$2 AND generation_revision=revision`,
   [req.bot,req.revision,admin]);
@@ -197,15 +197,15 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
   let ready=false;
   let stage="Could not confirm the current reference approval and pilot status.";
   try {
-    const profile=await approved(db,req,req.admin);
+    const profile=await approved(db,req,req);
     const others:Profile[]=[];
-    for(const subject of subjects.slice(1)) others.push(await approved(db,subject,req.admin));
+    for(const subject of subjects.slice(1)) others.push(await approved(db,subject,req));
     const prompt=photoPrompt(req,profile,others,counts);
     stage="OpenAI transport failed or returned an unreadable image.";
     const attachment=await edit(prompt,images,value=>{usage=accounting(value);});
     status="complete";
     stage="Image generated but the final approval or pause check failed.";
-    for(const subject of subjects) await approved(db,subject,req.admin);
+    for(const subject of subjects) await approved(db,subject,req);
     ready=true;
     return {attachment,name:"selfie.png"};
   } catch (error) {
