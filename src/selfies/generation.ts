@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 import {accounting,settings,Usage} from "./accounting";
 import {allowance,communityMembers} from "./members";
 import {selfieRoster} from "./roster";
@@ -15,7 +16,7 @@ interface Subject {
   revision:number;
 }
 export interface SelfieRequest extends Subject {
-  kind:"explicit";
+  kind:"explicit"|"social"|"solo";
   requestId:string;
   companions?:Subject[];
   requester:string;
@@ -45,13 +46,14 @@ export function photoPrompt(req:SelfieRequest,profile:Profile,others:Profile[]=[
       const end=start+counts[i]-1;
       const refs=`Images ${start}–${end} only (face, body${counts[i]===3?", secondary angle":""})`;
       start=end+1;
-      const name=selfieRoster.get(subjects[i].bot)?.name??(subjects[i].bot===req.requester?"the requesting member (Me)":`community member in selection ${i}`);
+      const name=selfieRoster.get(subjects[i].bot)?.name??(subjects[i].bot===req.requester?req.kind==="social"?"the conversation partner":"the requesting member (Me)":`community member in selection ${i}`);
       return `${refs}: ${name} (${i===0?"primary subject, ":""}${placements[subjects.length][i]}). ${p.appearance} ${p.features}`;
     })
   ] : ["Prioritize image one for facial identity. Use image two for body proportions."+(counts[0]===3?" Use image three for facial angles.":"")];
   return [
     perspectives[req.perspective??"selfie"],
     ...identity,
+    req.kind==="solo"?"Show exactly one person, the referenced Kin alone. No other people.":"",
     "Preserve facial identity, body proportions, hairstyle, tattoos, skin tone and distinguishing features.",
     ...(!group?[profile.appearance,profile.features]:[]),
     req.details || (group?"Capture a natural moment together.":"Create a natural photograph that suits the person in the references."),
@@ -96,6 +98,22 @@ async function edit(prompt:string,images:Buffer[],record:(usage?:Usage)=>void) {
 
 export class ReservationDenied extends Error {}
 
+// A pending public post holds a slot across midnight until Discord confirms its outcome.
+export async function kinSlot(db:Database,bot:string,kind:"social"|"solo",hash?:string){
+  const {rows:[state]}=await db.query(`WITH held AS (
+    SELECT bot_id,kin_photo FROM selfie_private.requests WHERE kin_photo IS NOT NULL AND
+    (delivery_pending OR (delivered_at AT TIME ZONE 'America/Chicago')::date =
+      (statement_timestamp() AT TIME ZONE 'America/Chicago')::date))
+    SELECT (SELECT count(*) FROM held)<kin_daily_cap AND
+      NOT EXISTS(SELECT FROM held WHERE bot_id=$1 AND kin_photo=$2) AND
+      NOT EXISTS(SELECT FROM selfie_private.requests WHERE bot_id=$1 AND scene_hash=$3
+        AND delivered_at>now()-interval '7 days') AND
+      (SELECT coalesce(sum(reserved_cents),0) FROM selfie_private.requests)+reserve_cents<=lifetime_cents AS available
+    FROM selfie_private.control WHERE singleton AND community_enabled AND NOT paused AND reserve_cents=25`,
+  [bot,kind,hash??null]);
+  return !!state?.available;
+}
+
 // Serialize eligibility + reservation. No elapsed-time or previous-failure gates.
 export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[][])=>Promise<void>) {
   return transaction(db,async()=>{
@@ -104,7 +122,16 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
     if(control.paused) throw new ReservationDenied("The selfie pilot is paused.");
     if(control.reserve_cents!==25) throw new ReservationDenied("The $0.25 reservation is misconfigured.");
     check(/^[1-9]\d{16,19}$/.test(req.requester));
-    if(!req.admin){
+    const automatic=req.kind!=="explicit";
+    let hash:string|null=null;
+    if(req.kind!=="explicit"){
+      const others=req.companions??[];
+      check(!req.admin && selfieRoster.has(req.bot) && req.details && req.details.trim() &&
+        (req.kind==="solo" ? !others.length && req.requester===req.bot :
+          req.kind==="social" && others.length===1 && others[0].bot===req.requester && !selfieRoster.has(req.requester)));
+      hash=createHash("sha256").update(req.details.toLowerCase().replace(/[^\p{L}\p{N}]/gu,"")).digest("hex");
+      if(!await kinSlot(db,req.bot,req.kind,hash)) throw new ReservationDenied("Kin photo unavailable.");
+    } else if(!req.admin){
       if(!control.community_enabled) throw new ReservationDenied("Community images are not enabled yet. You can register with /selfie-profile.");
       const day=await allowance(db,req.requester);
       if(!day.acknowledged) throw new ReservationDenied("Use /selfie-profile → Acknowledge public photos before requesting a public image.");
@@ -120,12 +147,12 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
       const name=selfieRoster.get(bot)?.name??"your profile";
       const {rows:[state]}=await db.query(`
       SELECT EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND member_name IS NOT NULL
-        AND opted_in_at IS NOT NULL) AS consent,
+        AND opted_in_at IS NOT NULL AND (NOT $3 OR social_consent_at IS NOT NULL)) AS consent,
         EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND revision=$2
         AND generation_revision=revision) AS approved,
         ARRAY(SELECT slot FROM selfie_private.refs WHERE bot_id=$1 AND retired_at IS NULL) AS active,
         EXISTS(SELECT FROM selfie_private.requests WHERE $1 IN (bot_id,companion_id,companion2_id,companion3_id) AND status='pending') AS pending`,
-      [bot,revision]);
+      [bot,revision,req.kind==="social"]);
       const labels={face:"Face",body:"Body",angle:"Secondary Angle"};
       if(member && !state.consent) throw new ReservationDenied("Use /selfie-profile to opt in, then ask an administrator to upload and approve your photos.");
       sets.push(state.active);
@@ -150,11 +177,11 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
     const [first,second,third]=req.companions??[];
     const result=await db.query(`
       INSERT INTO selfie_private.requests(request_id,bot_id,revision,reserved_cents,model,quality,dimensions,companion_id,companion_revision,allowance_user,delivery_pending,
-        companion2_id,companion2_revision,companion3_id,companion3_revision)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+        companion2_id,companion2_revision,companion3_id,companion3_revision,kin_photo,scene_hash)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
       ON CONFLICT DO NOTHING RETURNING request_id`,[req.requestId,req.bot,req.revision,control.reserve_cents,settings.model,settings.quality,settings.size,
-        first?.bot??null,first?.revision??null,req.admin?null:req.requester,!req.admin,
-        second?.bot??null,second?.revision??null,third?.bot??null,third?.revision??null]);
+        first?.bot??null,first?.revision??null,req.admin||automatic?null:req.requester,!req.admin,
+        second?.bot??null,second?.revision??null,third?.bot??null,third?.revision??null,automatic?req.kind:null,hash]);
     if(!result.rows.length) throw new ReservationDenied("This Discord request was already processed.");
   });
 }
@@ -164,16 +191,16 @@ async function approved(db:Database,req:Subject,request:SelfieRequest) {
   if(!selfieRoster.has(req.bot) && req.bot!==requester)
     check((await communityMembers(db,requester,admin,req.bot)).length===1);
   const {rows}=await db.query<{appearance:string;features:string}>(`SELECT appearance,features FROM selfie_private.identities, selfie_private.control
-    WHERE singleton AND NOT paused AND ($3 OR community_enabled) AND (member_name IS NULL OR opted_in_at IS NOT NULL) AND bot_id=$1 AND revision=$2 AND generation_revision=revision`,
-  [req.bot,req.revision,admin]);
+    WHERE singleton AND NOT paused AND ($3 OR community_enabled) AND (member_name IS NULL OR (opted_in_at IS NOT NULL AND (NOT $4 OR social_consent_at IS NOT NULL))) AND bot_id=$1 AND revision=$2 AND generation_revision=revision`,
+  [req.bot,req.revision,admin,request.kind==="social"]);
   check(rows.length===1);
   return rows[0];
 }
 
-// Only the private Discord handler calls this. Consent stays bound to the exact revision.
+// Both manual and Kin-initiated requests remain bound to the exact approved revisions.
 export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:string,req:SelfieRequest) {
   check(selfieRoster.has(req.bot) && process.env.OPENAI_API_KEY,"Generation disabled");
-  check(req.kind==="explicit" && req.bot===authenticatedBot && /^[1-9]\d{16,19}$/.test(req.requestId));
+  check(req.bot===authenticatedBot && /^[1-9]\d{16,19}$/.test(req.requestId));
   check(Object.prototype.hasOwnProperty.call(perspectives,req.perspective??"selfie"));
   const subjects=participants(req);
   const images:Buffer[]=[];

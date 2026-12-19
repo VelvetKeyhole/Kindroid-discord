@@ -18,6 +18,7 @@ import { supplementConversation } from "./memoryContext";
 import { MemoryExtractionWorker } from "./memoryExtraction";
 import { createMemoryDiagnostic, logMemoryDiagnostic } from "./memoryDiagnostics";
 import type { Reactions } from "./autonomy";
+import { offerSocial } from "./selfies/initiated";
 import { isProactivePost } from "./proactivePayload";
 
 //Bot back and forth (prevent infinite loop but allow for mentioning other bots in conversation)
@@ -316,6 +317,7 @@ async function createDiscordClientForBot(
             replyTimestamp = sent.createdAt.toISOString();
           }
         }
+        if(isMentioned && replyIds.length && !message.author.bot) offerSocial(message,aiResult.reply);
         // Scheduling is synchronous and does not wait for extraction or any database writes.
         if (scope && replyIds.length && client.user) memory?.extractor?.schedule(scope, [
           { authorId: message.author.id, authorName: message.author.globalName || message.author.username,

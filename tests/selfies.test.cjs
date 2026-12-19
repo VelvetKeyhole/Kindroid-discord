@@ -197,6 +197,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await db.exec(await readFile("migrations/selfie-community.sql","utf8"));
   await db.exec("CREATE UNIQUE INDEX selfie_member_day ON selfie_private.requests(allowance_user)");
   await db.exec(await readFile("migrations/selfie-credits.sql","utf8"));
+  await db.exec(await readFile("migrations/selfie-initiated.sql","utf8"));
   const key=randomBytes(32),actor="333333333333333333",bot="111111111111111111",other="222222222222222222";
   const admin=(id=actor,secret=key)=>new ReferenceAdmin(db,secret,id,new Set([actor]),new Set([bot,other]));
   const tile=background=>sharp({create:{width:160,height:160,channels:3,background}})
@@ -408,7 +409,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     const {profileConsent}=require("../dist/selfies/members");
     assert.equal((await profileConsent(db,guest.id)).community,false);
     await memberProfile(db,guest,"Alice","extend");
-    assert.deepEqual(await profileConsent(db,guest.id),{registered:true,community:true,published:true});
+    assert.deepEqual(await profileConsent(db,guest.id),{registered:true,community:true,published:true,social:false});
     assert.equal((await guestAdmin.generationStatus(guest.id))[0].authorized,true);
     const matches=choices(vincent,"alice",await communityMembers(db,user.id,false),[]);
     assert.equal(matches[0].value,"member:"+guest.id);
@@ -440,6 +441,41 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
       WHERE delivered_at IS NOT NULL`);
     await reserve(db,next);
     await finishDelivery(db,next.requestId,false);
+    const {kinSlot}=require("../dist/selfies/generation");
+    const beforeSocial=await allowance(db,user.id);
+    const social={...photo,kind:"social",details:"Making pasta together",requestId:"888888888888888895",companions:[photo.companions[0]]};
+    const solo={...social,kind:"solo",details:"Tasting pasta alone",companions:[],requester:vincent,requestId:"888888888888888896"};
+    await assert.rejects(reserve(db,social),/opt in/);
+    await memberProfile(db,user,"Changed","social");
+    await assert.rejects(reserve(db,{...social,requester:guest.id}));
+    await assert.rejects(reserve(db,{...solo,companions:social.companions}));
+    network.mock.mockImplementation(async(_,opts)=>{
+      const files=opts.body.getAll("image[]");
+      if(files.length===5) assert.deepEqual(Buffer.from(await files[3].arrayBuffer()),await manager.view(user.id,"face",1));
+      else {assert.equal(files.length,3);assert.match(opts.body.get("prompt"),/exactly one person/);}
+      return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}]})};
+    });
+    await generateSelfie(db,key,vincent,social);
+    assert.equal(await kinSlot(db,vincent,"social"),false);
+    await finishDelivery(db,social.requestId,false);
+    assert.equal(await kinSlot(db,vincent,"social"),true);
+    social.requestId="888888888888888897";
+    await generateSelfie(db,key,vincent,social);
+    await finishDelivery(db,social.requestId,true);
+    await assert.rejects(reserve(db,social),/unavailable/);
+    assert.ok(await kinSlot(db,vincent,"solo"));
+    await db.exec("UPDATE selfie_private.control SET kin_daily_cap=2");
+    await generateSelfie(db,key,vincent,solo);
+    assert.equal(await kinSlot(db,carl,"solo"),false);
+    await finishDelivery(db,solo.requestId,true);
+    assert.equal(await kinSlot(db,carl,"solo"),false);
+    assert.deepEqual(await allowance(db,user.id),beforeSocial);
+    await db.exec("UPDATE selfie_private.requests SET delivered_at=delivered_at-interval '1 day' WHERE kin_photo IS NOT NULL");
+    assert.ok(await kinSlot(db,vincent,"social"));
+    assert.ok(await kinSlot(db,vincent,"solo"));
+    await assert.rejects(reserve(db,solo),/unavailable/);
+    await memberProfile(db,user,"Changed","unsocial");
+    await assert.rejects(reserve(db,{...social,details:"different"}),/opt in/);
     await memberProfile(db,user,"Changed","withdraw");
     await assert.rejects(reserve(db,photo),/opt in/);
     assert.equal(accounting({output_tokens:824}).micros,null);

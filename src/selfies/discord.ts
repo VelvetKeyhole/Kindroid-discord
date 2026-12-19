@@ -6,6 +6,8 @@ import {check} from "./registry";
 import {selfieRoster} from "./roster";
 import type {Pool} from "pg";
 import {generateSelfie, ImageFailure, perspectives, ReservationDenied, SelfieRequest} from "./generation";
+import {startPhotos} from "./initiated";
+import type {BotConfig} from "../types";
 import {spendingReport} from "./accounting";
 
 import {profileConsent,memberProfile,finishDelivery,grant,communityMembers} from "./members";
@@ -15,6 +17,8 @@ const profileCommand=new SlashCommandBuilder().setName("selfie-profile")
   .addStringOption(o=>o.setName("action").setDescription("Your consent").setRequired(true).addChoices(
     {name:"Register or review my profile",value:"register"},
     {name:"Acknowledge public photos (no change to references)",value:"acknowledge"},
+    {name:"Allow Kin-initiated social photos",value:"social"},
+    {name:"Stop Kin-initiated social photos",value:"unsocial"},
     {name:"Withdraw permission for future use",value:"withdraw"}));
 
 const server="1543388507756691548";
@@ -85,23 +89,27 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
     const action=i.options.getString("action",true);
     const update=(value:string)=>memberProfile(pool,i.user,i.inCachedGuild()?i.member.displayName:i.user.displayName,value);
     let operation=action;
-    if(action!=="withdraw"){
+    if(action!=="withdraw" && action!=="unsocial"){
       const state=await profileConsent(pool,i.user.id).catch(()=>null);
       if(!state){
         await i.editReply({content:"Could not check your profile. Please try again."});
         return;
       }
       const register=action==="register";
-      if(register?state.community:state.published){
+      if(action==="social" && (!state.registered || state.social)){
+        await i.editReply({content:state.social?"Social photos already enabled.":"Register your profile first."});
+        return;
+      }
+      if(action!=="social" && (register?state.community:state.published)){
         await i.editReply({content:register?"Already registered for personal and community photos. No further consent is needed.":"Public visibility already acknowledged."});
         return;
       }
       if(register && state.registered) operation="extend";
-      const intro=operation==="extend"?"Your existing profile and reference approvals stay unchanged. "+communityNotice
+      const intro=action==="social"?"When you directly chat with a Kin, it may use your approved references with OpenAI to create and publicly post a photo of you together in that channel without a request. Choose Stop Kin-initiated social photos to opt out. ":operation==="extend"?"Your existing profile and reference approvals stay unchanged. "+communityNotice
         : register?"I agree to private storage and use of my approved references with OpenAI for my own photos. "+communityNotice
         : "This only acknowledges public delivery. It does not authorize other people to use your likeness. ";
       const button=new ButtonBuilder().setCustomId(i.id).setStyle(ButtonStyle.Primary)
-        .setLabel(operation==="extend"?"Allow community photos":register?"Agree to personal and community photos":"I acknowledge public photos");
+        .setLabel(action==="social"?"Allow Kin-initiated public photos":operation==="extend"?"Allow community photos":register?"Agree to personal and community photos":"I acknowledge public photos");
       const message=await i.editReply({content:intro+publicNotice,
         components:[new ActionRowBuilder<ButtonBuilder>().addComponents(button)]});
       const click=await message.awaitMessageComponent({componentType:ComponentType.Button,time:120000,
@@ -181,7 +189,7 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
 }
 
 // Registration does not authorize a paid call. Fail closed independently of chat.
-export async function startSelfiePilot(clients:Client[]) {
+export async function startSelfiePilot(clients:Client[],accounts:{client:Client;config:BotConfig}[]) {
   const path=process.env.SELFIE_REFERENCE_KEY_FILE;
   if (!path) return;
   const admins=new Set((process.env.MEMORY_ADMIN_USER_IDS??"").split(",").map(s=>s.trim()).filter(Boolean));
@@ -198,6 +206,7 @@ export async function startSelfiePilot(clients:Client[]) {
     await pool.end();
     throw Error("Registry key verification failed");
   }
+  startPhotos(accounts,pool,key);
   for(const client of clients){
     const register=()=>void registerKin(client,pool,key,admins).catch(()=>
       console.warn("[selfie] registration unavailable",client.user?.id));

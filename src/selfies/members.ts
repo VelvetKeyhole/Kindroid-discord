@@ -5,7 +5,7 @@ import {selfieRoster} from "./roster";
 export async function profileConsent(db:Database,id:string) {
   const {rows:[state]}=await db.query(`SELECT
     EXISTS(SELECT FROM selfie_private.public_output_consent WHERE user_id=$1) AS published,
-    i.opted_in_at IS NOT NULL AS registered,
+    i.opted_in_at IS NOT NULL AS registered, i.social_consent_at IS NOT NULL AS social,
     i.opted_in_at IS NOT NULL AND i.community_consent_at IS NOT NULL AS community
     FROM (SELECT $1::text AS id) u LEFT JOIN selfie_private.identities i
       ON i.bot_id=u.id AND i.member_name IS NOT NULL`,[id]);
@@ -17,8 +17,14 @@ export async function profileConsent(db:Database,id:string) {
 export async function memberProfile(db:Database,user:{id:string;bot:boolean;displayName:string},
   displayName:string,action:string) {
   check(!user.bot && /^[1-9]\d{16,19}$/.test(user.id) && !selfieRoster.has(user.id));
+  if(action==="social" || action==="unsocial"){
+    const result=await db.query(`UPDATE selfie_private.identities SET social_consent_at=CASE WHEN $2 THEN now() END
+      WHERE bot_id=$1 AND member_name IS NOT NULL AND opted_in_at IS NOT NULL RETURNING bot_id`,[user.id,action==="social"]);
+    if(!result.rows.length) return "Register your profile first.";
+    return action==="social"?"Kin-initiated public photos enabled for your direct conversations.":"Kin-initiated photos disabled. Other permissions are unchanged.";
+  }
   if(action==="withdraw"){
-    await db.query(`UPDATE selfie_private.identities SET community_consent_at=NULL,opted_in_at=NULL,generation_revision=NULL
+    await db.query(`UPDATE selfie_private.identities SET social_consent_at=NULL,community_consent_at=NULL,opted_in_at=NULL,generation_revision=NULL
       WHERE bot_id=$1 AND member_name IS NOT NULL`,[user.id]);
     return "Future use of your references is disabled. Stored files are not deleted. Requests already sent cannot be recalled.";
   }

@@ -133,7 +133,7 @@ async function main(): Promise<void> {
       } catch { console.warn("[proactive] disabled"); }
     }
     console.log("All bots initialized successfully!");
-    void startSelfiePilot(clients).catch(()=>console.warn("[selfie] disabled: configuration"));
+    void startSelfiePilot(clients,connectedBots(botConfigs)).catch(()=>console.warn("[selfie] disabled: configuration"));
     void import("./voice").then(m=>m.startVoice(connectedBots(botConfigs)))
       .catch(()=>console.warn("[voice] pilot unavailable"));
 
