@@ -104,8 +104,7 @@ export async function kinSlot(db:Database,bot:string,kind:"social"|"solo",hash?:
     SELECT bot_id,kin_photo FROM selfie_private.requests WHERE kin_photo IS NOT NULL AND
     (delivery_pending OR (delivered_at AT TIME ZONE 'America/Chicago')::date =
       (statement_timestamp() AT TIME ZONE 'America/Chicago')::date))
-    SELECT (SELECT count(*) FROM held)<kin_daily_cap AND
-      NOT EXISTS(SELECT FROM held WHERE bot_id=$1 AND kin_photo=$2) AND
+    SELECT NOT EXISTS(SELECT FROM held WHERE bot_id=$1 AND kin_photo=$2) AND
       NOT EXISTS(SELECT FROM selfie_private.requests WHERE bot_id=$1 AND scene_hash=$3
         AND delivered_at>now()-interval '7 days') AND
       (SELECT coalesce(sum(reserved_cents),0) FROM selfie_private.requests)+reserve_cents<=lifetime_cents AS available

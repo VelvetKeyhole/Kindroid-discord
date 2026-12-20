@@ -30,3 +30,38 @@ test("direct human only, shared-character decision or abstention",async()=>{
   await decide(config,bot,undefined,async()=>({type:"rate_limited"}),reason=>diagnostics.push(reason));
   assert.deepEqual(diagnostics,["declined","invalid_format","invalid_scene","rate_limited"]);
 });
+
+test("independent solo decisions and unsampled direct social delivery",async t=>{
+  const {startPhotos,offerSolo,offerSocial}=require("../dist/selfies/initiated");
+  const [a,b]=selfieRoster.keys();
+  const guildId="1543388507756691548";
+  const posts=[],completed=[],offers=[];
+  const env={...process.env};
+  t.after(()=>{process.env=env;});
+  process.env.OPENAI_API_KEY="mock";
+  process.env.KINDROID_INFER_URL="https://api.kindroid.ai/v1/discord-bot";
+  const accounts=[a,b].map(id=>({config:{sharedAiCode:id},client:{user:{id},isReady:()=>true,
+    channels:{cache:{get:channel=>({type:0,guildId,permissionsFor:()=>({has:()=>true}),
+      send:async payload=>{posts.push([channel,payload.files[0]]);return {createdAt:new Date()};}})}}}}));
+  const db={connect:async()=>({query(){},release(){}}),query:async(sql,args)=>{
+    if(sql.includes("FROM held"))return {rows:[{available:true}]};
+    if(sql.includes("proactive_control"))return {rowCount:1};
+    return {rows:args.filter(Boolean).map(bot_id=>({bot_id,revision:1}))};
+  }};
+  t.mock.method(require("../dist/kindroidAPI"),"callKindroidAI",async(code,context)=>{
+    offers.push(code);
+    if(context.length===1)assert.match(context[0].text,/painting/);
+    return {type:"success",reply:code===b?"SKIP":'{"scene":"painting"}'};
+  });
+  t.mock.method(require("../dist/selfies/generation"),"generateSelfie",async(_,key,id,req)=>[id,req.kind,req.requester]);
+  t.mock.method(require("../dist/selfies/members"),"finishDelivery",async(_,id,ok)=>completed.push(ok));
+  startPhotos(accounts,db,Buffer.alloc(32));
+  await Promise.all(accounts.map(({client})=>offerSolo(client,"painting")));
+  t.mock.method(Math,"random",()=>0.99);
+  const channelId=selfieRoster.get(a).channel;
+  await offerSocial({client:accounts[0].client,id:"123",author:{id:"human"},guildId,channelId,type:0,
+    content:"Let's paint",createdTimestamp:Date.now(),mentions:{roles:new Set(),users:new Set([a])}},"Sure");
+  assert.deepEqual(offers,[a,b,a]);
+  assert.deepEqual(posts,[[channelId,[a,"solo",a]],[channelId,[a,"social","human"]]]);
+  assert.deepEqual(completed,[true,true]);
+});

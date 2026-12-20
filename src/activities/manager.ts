@@ -57,7 +57,8 @@ export class ActivityManager {
   private timer?: NodeJS.Timeout;
 
   constructor(private config: Settings, profiles: Profile[], clients: Client[],
-    private store?: ActivityStore, private random = Math.random, now = Date.now()) {
+    private store?: ActivityStore, private random = Math.random, now = Date.now(),
+    private onRotation?: (client:Client, activity:string)=>void) {
     log("configuration_loaded", config.enabled ? "enabled" : "disabled",
       config.paused ? "paused" : "unpaused", config.clock ? "timezone_set" : "timed_entries_excluded");
     if (!config.enabled || config.paused) return;
@@ -183,6 +184,7 @@ export class ActivityManager {
     }
     s.current = choice.id;
     s.rotation = next;
+    if (!preview) this.onRotation?.(client,choice.text);
     log(bot, preview ? "would_set" : "submitted", choice.id, "next_rotation", new Date(next.due).toISOString());
   }
 
@@ -199,7 +201,7 @@ export function activityProfiles(): Profile[] {
   return [vincent, ...additionalProfiles];
 }
 
-export function startActivities(clients: Client[]) {
+export function startActivities(clients: Client[], onRotation?: (client:Client, activity:string)=>void) {
   let pool: Pool | undefined;
   let manager: ActivityManager | undefined;
   try {
@@ -211,7 +213,7 @@ export function startActivities(clients: Client[]) {
         connectionTimeoutMillis: 2000, statement_timeout: 2000, query_timeout: 3000});
       pool.on("error", () => log("database_error"));
     }
-    manager = new ActivityManager(config, profiles, clients, pool && new ActivityStore(pool));
+    manager = new ActivityManager(config, profiles, clients, pool && new ActivityStore(pool), undefined, undefined, onRotation);
     manager.start();
   } catch { log("invalid_configuration", "disabled"); }
   return () => {

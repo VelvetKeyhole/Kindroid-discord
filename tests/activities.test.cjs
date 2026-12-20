@@ -74,11 +74,13 @@ test("all 19 activity profiles match authenticated IDs and rotate independently"
   const clients=profiles.map(client).reverse();
   // Keep both draws inside the same eligibility window, away from dinner expiry.
   const noon=Date.UTC(2026,11,16,12);
-  const manager=new ActivityManager(live,profiles,clients,store(),()=>0,noon);
+  const offers=[];
+  const manager=new ActivityManager(live,profiles,clients,store(),()=>0,noon,(c,text)=>offers.push([c.user.id,text]));
   await manager.tick(noon+6*minute);
   await manager.tick(noon+187*minute);
   assert.equal(events("client_matched").length,19);
   assert.equal(events("submitted").length,38);
+  for(const p of profiles)assert.equal(offers.filter(([id,text])=>id===p.bot&&p.library.some(a=>a.text===text)).length,2);
   for(const p of profiles){
     assert.equal(p.library.length,p===vincent?21:15);
     assert.ok(p.library.every(a=>a.id.startsWith(expected.get(p.bot)+"-")));

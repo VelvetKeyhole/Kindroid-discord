@@ -466,9 +466,13 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     assert.ok(await kinSlot(db,vincent,"solo"));
     await db.exec("UPDATE selfie_private.control SET kin_daily_cap=2");
     await generateSelfie(db,key,vincent,solo);
-    assert.equal(await kinSlot(db,carl,"solo"),false);
+    assert.ok(await kinSlot(db,carl,"solo"));
     await finishDelivery(db,solo.requestId,true);
+    assert.equal(await kinSlot(db,vincent,"solo"),false);
+    assert.ok(await kinSlot(db,carl,"solo"));
+    await db.exec("UPDATE selfie_private.control SET lifetime_cents=(SELECT sum(reserved_cents) FROM selfie_private.requests)");
     assert.equal(await kinSlot(db,carl,"solo"),false);
+    await db.exec("UPDATE selfie_private.control SET lifetime_cents=4500");
     assert.deepEqual(await allowance(db,user.id),beforeSocial);
     await db.exec("UPDATE selfie_private.requests SET delivered_at=delivered_at-interval '1 day' WHERE kin_photo IS NOT NULL");
     assert.ok(await kinSlot(db,vincent,"social"));

@@ -7,6 +7,7 @@ import { loadMemoryConfig } from "./memoryConfig";
 import { MemoryStore } from "./memoryStore";
 import { loadAutonomy, Reactions } from "./autonomy";
 import { startActivities } from "./activities/manager";
+import { offerSolo } from "./selfies/initiated";
 import { startSelfiePilot } from "./selfies/discord";
 
 dotenv.config();
@@ -123,7 +124,10 @@ async function main(): Promise<void> {
       ? createDatabase() : undefined;
     const reactions = profiles.size ? new Reactions(profiles, socialDb) : undefined;
     const clients = await initializeAllBots(botConfigs, memoryRuntime, reactions);
-    const stopActivities = startActivities(clients);
+    const photosReady = startSelfiePilot(clients,connectedBots(botConfigs)).catch(()=>console.warn("[selfie] disabled: configuration"));
+    const stopActivities = startActivities(clients,(client,activity)=>{
+      void photosReady.then(()=>offerSolo(client,activity)).catch(()=>console.warn("[kin-photo] solo unavailable"));
+    });
     let stopProactive: (() => void) | undefined;
     let proactiveDb: ReturnType<typeof createDatabase> | undefined;
     if (process.env.DATABASE_URL) {
@@ -133,7 +137,6 @@ async function main(): Promise<void> {
       } catch { console.warn("[proactive] disabled"); }
     }
     console.log("All bots initialized successfully!");
-    void startSelfiePilot(clients,connectedBots(botConfigs)).catch(()=>console.warn("[selfie] disabled: configuration"));
     void import("./voice").then(m=>m.startVoice(connectedBots(botConfigs)))
       .catch(()=>console.warn("[voice] pilot unavailable"));
 
