@@ -14,6 +14,23 @@ export async function transcribe(pcm:Buffer,signal:AbortSignal) {
   return "text" in result ? result.text.trim() : "";
 }
 
+// Never forward SDK exception text, headers, audio or transcripts to Discord or logs.
+export function transcriptionFailure(error:unknown) {
+  const e=error as {statusCode?:number;body?:{detail?:{status?:string;code?:string;message?:string}}};
+  const detail=e?.body?.detail;
+  const code=detail?.status??detail?.code;
+  const status=e?.statusCode;
+  if(status===401 || status===403){
+    if(code==="missing_permissions" || code==="missing_permission" || /missing.*permission/i.test(detail?.message??""))
+      return `ElevenLabs HTTP ${status}. Enable Speech to Text on the API key.`;
+    if(code==="quota_exceeded") return "ElevenLabs quota exhausted.";
+    return `ElevenLabs HTTP ${status}. Check API key and transcription access.`;
+  }
+  if(status===429) return "ElevenLabs transcription rate limited.";
+  if(status===422 || status===400) return "ElevenLabs rejected the audio or request format.";
+  return "Transcription unavailable.";
+}
+
 type Speaker={name:string;bot:boolean};
 type Options={
   receiver:VoiceReceiver;
@@ -22,10 +39,11 @@ type Options={
   available:()=>boolean;
   reply:(lines:ConversationMessage[],signal:AbortSignal)=>Promise<void>;
   recognize?:typeof transcribe;
+  report?:(message:string)=>void;
 };
 
 // One receiver per room. Group overlapping utterances into a single conversational turn.
-export function listen({receiver,bot,member,available,reply,recognize=transcribe}:Options) {
+export function listen({receiver,bot,member,available,reply,report,recognize=transcribe}:Options) {
   const active=new Map<string,()=>void>();
   const pending=new Set<Promise<ConversationMessage|undefined>>();
   let controller=new AbortController();
@@ -67,9 +85,16 @@ export function listen({receiver,bot,member,available,reply,recognize=transcribe
         pending.add((async()=>{
           try {
             const text=await recognize(audio,signal);
+            if(!signal.aborted) report?.(text.trim()?"Transcription succeeded.":"No speech recognized.");
             const user=human(id);
             if(user && text.trim() && !signal.aborted) return {username:user.name+" ["+createHash("sha256").update(id).digest("hex").slice(0,12)+"]",text};
-          } catch { if(!signal.aborted) console.warn("[voice] transcription unavailable"); }
+          } catch(error) {
+            if(!signal.aborted){
+              const reason=transcriptionFailure(error);
+              console.warn("[voice] transcription failed",reason);
+              report?.(reason);
+            }
+          }
           finally { audio.fill(0); }
         })());
       }

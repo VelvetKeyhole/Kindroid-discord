@@ -36,6 +36,7 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
   let turns:ConversationMessage[]=[];
   const player=createAudioPlayer();
   player.on("error",()=>console.warn("[voice] playback failed"));
+  let lastSpeech="";
   let stopListening:(()=>void)|undefined;
   function stop(redeafen=true) {
     const end=stopListening;
@@ -64,7 +65,7 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
     if(action==="stop"){ stop(); return "Listening off."; }
     if(action==="leave"){ close(); return "Disconnected."; }
     if(action==="status") return (connection?.state.status??"Offline")+(stopListening?". Listening active. ":". Listening off. ")+
-      (available?"Speech configured.":"Speech needs ELEVENLABS_API_KEY and VOICE_IDS.");
+      (available?"Speech configured.":"Speech needs ELEVENLABS_API_KEY and VOICE_IDS.")+(lastSpeech?" Last microphone result: "+lastSpeech:"");
     const channel=i.member.voice.channel;
     if(channel?.type!==ChannelType.GuildVoice || !channel.viewable || (action==="join" && !channel.joinable) || !channel.speakable || i.guild.members.me?.voice.serverMute)
       return "Join a regular voice channel where the bot can View, Connect and Speak. Check capacity and server mute.";
@@ -106,7 +107,9 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
         if(!current() || !c.rejoin({channelId:channel.id,selfDeaf:false,selfMute:false})){
           stop(); return "Unable to start listening.";
         }
+        lastSpeech="Waiting for speech.";
         const release=listen({
+          report:message=>{lastSpeech=message;},
           receiver:c.receiver,bot:pilot,
           member:id=>{
             const m=channel.members.get(id);

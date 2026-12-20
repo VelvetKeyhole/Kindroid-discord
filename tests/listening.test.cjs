@@ -45,6 +45,31 @@ test("per-speaker audio, silence, overlapping turns, stale replies and clean sto
   assert.equal(speaking.listenerCount("start"),0);
 });
 
+test("decoded microphone speech reports missing STT permission privately and never calls Kindroid on rejection",async t=>{
+  const speaking=new EventEmitter(),stream=new PassThrough({objectMode:true});
+  let report="";
+  const warn=t.mock.method(console,"warn",()=>{});
+  const reply=t.mock.fn(async()=>{});
+  const recognize=t.mock.fn(async()=>{
+    throw {statusCode:401,body:{detail:{status:"missing_permissions",message:"private fixture"}}};
+  });
+  const subscribe=t.mock.fn(()=>stream);
+  const stop=listen({receiver:{speaking,subscribe},bot:"pilot",member:()=>({name:"Speaker",bot:false}),
+    available:()=>true,reply,recognize,report:s=>{report=s;}});
+  const codec=new Opus(16000,1,Opus.Application.VOIP);
+  t.after(()=>{stop();codec.delete();});
+  speaking.emit("start","admin-id");
+  const frame=Buffer.alloc(640);
+  for(let n=0;n<320;n++)frame.writeInt16LE(Math.round(8000*Math.sin(n*0.25)),n*2);
+  for(let j=0;j<10;j++)stream.write(codec.encode(frame,320));
+  stream.end();await tick();
+  assert.equal(subscribe.mock.calls[0].arguments[0],"admin-id");
+  assert.equal(recognize.mock.calls[0].arguments[0].length,6400);
+  assert.equal(reply.mock.callCount(),0);
+  assert.match(report,/401.*Speech to Text/);
+  assert.doesNotMatch(warn.mock.calls[0].arguments.join(" ")+report,/private fixture/);
+});
+
 test("notice precedes capture, manual stop and disconnect restore listening off",async t=>{
   const old=process.env.ELEVENLABS_API_KEY;
   process.env.ELEVENLABS_API_KEY="mock";
