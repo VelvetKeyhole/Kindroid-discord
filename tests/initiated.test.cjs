@@ -14,12 +14,17 @@ test("direct human only, shared-character decision or abstention",async()=>{
     {mentions:{...message.mentions,users:new Set([bot,"other"])}}])
     assert.equal(directPartner({...message,...patch},bot,reply),undefined);
   const config={sharedAiCode:"mock",enableFilter:false};
-  assert.equal(await decide(config,bot,{message,reply},async(code,context)=>{
+  assert.deepEqual(await decide(config,bot,{message,reply},async(code,context)=>{
     assert.equal(code,"mock");
     assert.equal(context[0].text,message.content);
     assert.equal(context[1].text,reply);
     return {type:"success",reply:'{"scene":"Baking together"}'};
-  }),"Baking together");
+  }),{scene:"Baking together",caption:undefined});
+  for(const caption of [null,42,"","@everyone","x".repeat(2001),"No witnesses."]){
+    const photo=await decide(config,bot,undefined,async()=>({type:"success",reply:JSON.stringify({scene:"Baking",caption})}));
+    assert.equal(photo.scene,"Baking");
+    assert.equal(photo.caption,caption==="No witnesses."?caption:undefined);
+  }
   const diagnostics=[];
   for(const value of ["SKIP","plain dialogue","{}"])
     assert.equal(await decide(config,bot,undefined,async(_,context)=>{
@@ -42,7 +47,7 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   process.env.KINDROID_INFER_URL="https://api.kindroid.ai/v1/discord-bot";
   const accounts=[a,b].map(id=>({config:{sharedAiCode:id},client:{user:{id},isReady:()=>true,
     channels:{cache:{get:channel=>({type:0,guildId,permissionsFor:()=>({has:()=>true}),
-      send:async payload=>{posts.push([channel,payload.files[0]]);return {createdAt:new Date()};}})}}}}));
+      send:async payload=>{assert.deepEqual(payload.allowedMentions.parse,[]);posts.push([channel,payload.files[0],payload.content]);return {createdAt:new Date()};}})}}}}));
   const db={connect:async()=>({query(){},release(){}}),query:async(sql,args)=>{
     if(sql.includes("FROM held"))return {rows:[{available:true}]};
     if(sql.includes("proactive_control"))return {rowCount:1};
@@ -51,9 +56,9 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   t.mock.method(require("../dist/kindroidAPI"),"callKindroidAI",async(code,context)=>{
     offers.push(code);
     if(context.length===1)assert.match(context[0].text,/painting/);
-    return {type:"success",reply:code===b?"SKIP":'{"scene":"painting"}'};
+    return {type:"success",reply:code===b?"SKIP":JSON.stringify({scene:"painting",caption:context.length===1?"Found my muse.":"You owe me a clean apron."})};
   });
-  t.mock.method(require("../dist/selfies/generation"),"generateSelfie",async(_,key,id,req)=>[id,req.kind,req.requester]);
+  t.mock.method(require("../dist/selfies/generation"),"generateSelfie",async(_,key,id,req)=>{assert.equal(req.details,"painting");return [id,req.kind,req.requester];});
   t.mock.method(require("../dist/selfies/members"),"finishDelivery",async(_,id,ok)=>completed.push(ok));
   startPhotos(accounts,db,Buffer.alloc(32));
   await Promise.all(accounts.map(({client})=>offerSolo(client,"painting")));
@@ -62,6 +67,6 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   await offerSocial({client:accounts[0].client,id:"123",author:{id:"human"},guildId,channelId,type:0,
     content:"Let's paint",createdTimestamp:Date.now(),mentions:{roles:new Set(),users:new Set([a])}},"Sure");
   assert.deepEqual(offers,[a,b,a]);
-  assert.deepEqual(posts,[[channelId,[a,"solo",a]],[channelId,[a,"social","human"]]]);
+  assert.deepEqual(posts,[[channelId,[a,"solo",a],"Found my muse."],[channelId,[a,"social","human"],"You owe me a clean apron."]]);
   assert.deepEqual(completed,[true,true]);
 });
