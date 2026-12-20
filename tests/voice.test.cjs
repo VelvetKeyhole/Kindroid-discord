@@ -9,8 +9,9 @@ test("manual deafened voice pilot, identity, recovery and no paid retry",async t
   process.env.ELEVENLABS_API_KEY="fixture";
   t.after(()=>{if(previous===undefined)delete process.env.ELEVENLABS_API_KEY;else process.env.ELEVENLABS_API_KEY=previous;});
   const id=process.env.VOICE_BOT_ID||"1549286701933789214";
-  const channel={id:"room",viewable:true,joinable:true,speakable:true,type:ChannelType.GuildVoice};
-  const interaction=action=>({applicationId:id,client:{user:{id}},guildId:"1543388507756691548",
+  const posts=[];
+  const channel={id:"room",guild:{members:{me:{displayName:"Vincent"}}},send:async p=>{posts.push(p);return {id:String(posts.length)};},viewable:true,joinable:true,speakable:true,type:ChannelType.GuildVoice};
+  const interaction=action=>({id:"interaction",applicationId:id,client:{user:{id}},guildId:"1543388507756691548",
     memberPermissions:{has:()=>true},guild:{members:{}},member:{displayName:"Owner",voice:{channel,channelId:"room"}},
     user:{id:"admin"},inCachedGuild:()=>true,options:{getSubcommand:()=>action,getString:()=>"Question"}});
   const c=Object.assign(new EventEmitter(),{state:{status:S.Ready},subscribe(){},destroy(){this.state.status=S.Destroyed;}});
@@ -36,6 +37,9 @@ test("manual deafened voice pilot, identity, recovery and no paid retry",async t
   assert.equal(ask.mock.calls[0].arguments[1][0].username,"Owner");
   assert.equal(speak.mock.callCount(),1);
   assert.equal(speak.mock.calls[0].arguments[1],"reply");
+  assert.deepEqual(posts.map(p=>p.content),["**Owner**: Question","**Vincent**: reply"]);
+  assert.notEqual(posts[0].nonce,posts[1].nonce);
+  assert.ok(posts.every(p=>p.enforceNonce && !p.allowedMentions.parse.length));
   await handle(interaction("leave"));
   assert.equal(c.state.status,S.Destroyed);
   assert.ok(speak.mock.calls[0].arguments[2].aborted);

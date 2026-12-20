@@ -38,12 +38,13 @@ type Options={
   member:(id:string)=>Speaker|undefined;
   available:()=>boolean;
   reply:(lines:ConversationMessage[],signal:AbortSignal)=>Promise<void>;
+  transcript?:(name:string,text:string)=>Promise<void>;
   recognize?:typeof transcribe;
   report?:(message:string)=>void;
 };
 
 // One receiver per room. Group overlapping utterances into a single conversational turn.
-export function listen({receiver,bot,member,available,reply,report,recognize=transcribe}:Options) {
+export function listen({receiver,bot,member,available,reply,report,transcript,recognize=transcribe}:Options) {
   const active=new Map<string,()=>void>();
   const pending=new Set<Promise<ConversationMessage|undefined>>();
   let controller=new AbortController();
@@ -87,7 +88,11 @@ export function listen({receiver,bot,member,available,reply,report,recognize=tra
             const text=await recognize(audio,signal);
             if(!signal.aborted) report?.(text.trim()?"Transcription succeeded.":"No speech recognized.");
             const user=human(id);
-            if(user && text.trim() && !signal.aborted) return {username:user.name+" ["+createHash("sha256").update(id).digest("hex").slice(0,12)+"]",text};
+            if(user && text.trim() && !signal.aborted){
+              audio.fill(0);
+              await transcript?.(user.name,text).catch(()=>report?.("Transcript could not be posted."));
+              return {username:user.name+" ["+createHash("sha256").update(id).digest("hex").slice(0,12)+"]",text};
+            }
           } catch(error) {
             if(!signal.aborted){
               const reason=transcriptionFailure(error);

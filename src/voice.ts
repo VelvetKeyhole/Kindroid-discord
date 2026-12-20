@@ -1,4 +1,6 @@
-import {ChannelType,ChatInputCommandInteraction,Client,MessageFlags,SlashCommandBuilder} from "discord.js";
+import {createHash,randomUUID} from "node:crypto";
+import {sendProactivePart,splitProactive} from "./proactivePayload";
+import {VoiceChannel,escapeMarkdown,ChannelType,ChatInputCommandInteraction,Client,MessageFlags,SlashCommandBuilder} from "discord.js";
 import {AudioPlayerStatus,VoiceConnectionStatus as State,createAudioPlayer,createAudioResource,
   entersState,joinVoiceChannel,StreamType,VoiceConnection} from "@discordjs/voice";
 import {listen} from "./listening";
@@ -15,8 +17,17 @@ const command=new SlashCommandBuilder().setName("voice").setDescription("Manage 
   .addSubcommand(s=>s.setName("status").setDescription("Check voice connection and speech setup"))
   .addSubcommand(s=>s.setName("listen").setDescription("Start paid transcription after informing everyone in your room"))
   .addSubcommand(s=>s.setName("stop").setDescription("Immediately stop listening and cancel the spoken turn"))
-  .addSubcommand(s=>s.setName("ask").setDescription("Paid Kindroid reply spoken to everyone in your voice channel")
+  .addSubcommand(s=>s.setName("ask").setDescription("Question and paid spoken answer are public in your voice channel chat")
     .addStringOption(o=>o.setName("question").setDescription("Question for this Kin").setRequired(true)));
+
+async function display(room:VoiceChannel,name:string,text:string,valid:()=>boolean,turn:string=randomUUID()){
+  const parts=splitProactive("**"+escapeMarkdown(name)+"**: "+text);
+  for(const [index,part] of parts.entries()){
+    if(!valid()) return;
+    const nonce=createHash("sha256").update(turn+":"+index).digest("hex").slice(0,24);
+    await sendProactivePart(room,pilot,part,nonce);
+  }
+}
 
 async function synthesize(voice:string,text:string,signal:AbortSignal) {
   const {ElevenLabsClient}=await import("@elevenlabs/elevenlabs-js");
@@ -37,10 +48,13 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
   const player=createAudioPlayer();
   player.on("error",()=>console.warn("[voice] playback failed"));
   let lastSpeech="";
+  let listening=false;
   let stopListening:(()=>void)|undefined;
   function stop(redeafen=true) {
     const end=stopListening;
     stopListening=undefined;
+    listening=false;
+    lastSpeech="";
     if(!end) return;
     end();
     const c=connection;
@@ -64,7 +78,7 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
     const available=voice && process.env.ELEVENLABS_API_KEY;
     if(action==="stop"){ stop(); return "Listening off."; }
     if(action==="leave"){ close(); return "Disconnected."; }
-    if(action==="status") return (connection?.state.status??"Offline")+(stopListening?". Listening active. ":". Listening off. ")+
+    if(action==="status") return (connection?.state.status??"Offline")+(listening?". Listening active. ":stopListening?". Listening starting. ":". Listening off. ")+
       (available?"Speech configured.":"Speech needs ELEVENLABS_API_KEY and VOICE_IDS.")+(lastSpeech?" Last microphone result: "+lastSpeech:"");
     const channel=i.member.voice.channel;
     if(channel?.type!==ChannelType.GuildVoice || !channel.viewable || (action==="join" && !channel.joinable) || !channel.speakable || i.guild.members.me?.voice.serverMute)
@@ -96,20 +110,24 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
       channel.speakable && channel.viewable && !i.guild.members.me?.voice.serverMute;
     if(action==="listen"){
       if(stopListening) return "Listening is already active or starting.";
-      const noticeText="🎙️ Voice transcription ON. Human speech goes to ElevenLabs for transcription and Kindroid for replies. An administrator can use /voice stop.";
+      const noticeText="🎙️ Voice transcription ON. Speech goes to ElevenLabs and shared Kindroid. Speaker names, transcripts and replies are public in this chat.";
       let cancelled=false;
       stopListening=()=>{cancelled=true;};
       try {
-        const notice=await channel.send({content:noticeText,allowedMentions:{parse:[]}});
+        const notice=await channel.send({content:"🎙️ Preparing transcription. Speaker names, transcripts and replies will be public in this chat. Speech goes to ElevenLabs and shared Kindroid.",allowedMentions:{parse:[]}});
         const clear=()=>void notice.edit("Voice transcription OFF.").catch(()=>console.warn("[voice] notice update failed"));
         if(cancelled){clear();return "Listening cancelled.";}
         stopListening=clear;
         if(!current() || !c.rejoin({channelId:channel.id,selfDeaf:false,selfMute:false})){
           stop(); return "Unable to start listening.";
         }
+        await notice.edit(noticeText);
+        if(stopListening!==clear){ clear(); return "Listening cancelled."; }
+        if(!current()){stop();return "Voice session changed.";}
         lastSpeech="Waiting for speech.";
         const release=listen({
-          report:message=>{lastSpeech=message;},
+          report:message=>{if(listening) lastSpeech=message;},
+          transcript:(name,text)=>display(channel,name,text,()=>listening && current()),
           receiver:c.receiver,bot:pilot,
           member:id=>{
             const m=channel.members.get(id);
@@ -117,7 +135,7 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
           },
           available:()=>current() && player.state.status===AudioPlayerStatus.Idle,
           reply:async(lines,signal)=>{
-            const result=await respond(lines,signal,current,i.client.user.username,voice);
+            const result=await respond(lines,signal,current,i.client.user.username,voice,channel);
             if(!signal.aborted && result!=="Playback started.") console.warn("[voice] spoken reply unavailable");
           }
         });
@@ -134,6 +152,7 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
           turns=[];
           clear();
         };
+        listening=true;
         return "Listening active. Use /voice stop to disable. Restart listening after new participants join.";
       } catch {
         if(!cancelled) stop();
@@ -141,22 +160,34 @@ export function voicePilot(config:BotConfig,admins:Set<string>,voice:string|unde
       }
     }
     const question={username:i.member.displayName,text:i.options.getString("question",true)};
-    return respond([question],abort.signal,current,i.client.user.username,voice);
+    return respond([question],abort.signal,current,i.client.user.username,voice,channel,i.id);
   }
-  async function respond(lines:ConversationMessage[],signal:AbortSignal,valid:()=>boolean,name:string,voice:string) {
+  async function respond(lines:ConversationMessage[],signal:AbortSignal,valid:()=>boolean,name:string,voice:string,room:VoiceChannel,interactionId?:string) {
     if(busy || player.state.status!==AudioPlayerStatus.Idle) return "Already answering.";
     busy=true;
     const current=()=>!signal.aborted && valid();
+    let displayFailed=false;
     try {
+      if(interactionId){
+        await display(room,lines[0].username,lines[0].text,current,interactionId).catch(()=>{displayFailed=true;});
+        if(!current()) return "Voice session changed. Cancelled.";
+      }
       const result=await ask(config.sharedAiCode,[...turns,...lines],config.enableFilter,true);
       if(result.type!=="success" || !result.reply.trim()) return "Kindroid did not return a reply.";
       if(!current()) return "Voice session changed. Cancelled.";
+      const posted=display(room,room.guild.members.me?.displayName??name,result.reply,current,
+        interactionId?interactionId+"-reply":undefined).catch(()=>{displayFailed=true;});
       const audio=await speak(voice,result.reply,signal);
       if(!current()){ audio.destroy(); return "Voice session changed. Cancelled."; }
       player.play(createAudioResource(audio,{inputType:StreamType.OggOpus}));
       await entersState(player,AudioPlayerStatus.Playing,15000);
       if(!current()) return "Session ended.";
       turns=[...turns,...lines,{username:name,text:result.reply}].slice(-30);
+      await posted;
+      if(displayFailed){
+        if(listening) lastSpeech="Could not post voice chat text. Check Send Messages.";
+        return "Playback started but chat delivery failed. Check Send Messages.";
+      }
       return "Playback started.";
     } catch {
       player.stop(true);

@@ -1,6 +1,6 @@
 /// <reference lib="es2022.intl" />
 import {createHash} from "node:crypto";
-import type {Message, TextChannel} from "discord.js";
+import type {Message, TextChannel, VoiceChannel} from "discord.js";
 
 // Only an authenticated reply can supply content. Never serialize the request,
 // its headers, or its instructions as a fallback.
@@ -42,7 +42,7 @@ export function isProactivePost(message:Message) {
     pending.has(fingerprint(message.author.id,message.channelId,message.content)));
 }
 
-export async function sendProactivePart(channel:TextChannel,bot:string,content:string,nonce:string) {
+export async function sendProactivePart(channel:TextChannel|VoiceChannel,bot:string,content:string,nonce:string) {
   const key=fingerprint(bot,channel.id,content);
   pending.add(key);
   try {
