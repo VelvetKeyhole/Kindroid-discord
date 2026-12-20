@@ -20,10 +20,13 @@ test("direct human only, shared-character decision or abstention",async()=>{
     assert.equal(context[1].text,reply);
     return {type:"success",reply:'{"scene":"Baking together"}'};
   }),"Baking together");
+  const diagnostics=[];
   for(const value of ["SKIP","plain dialogue","{}"])
     assert.equal(await decide(config,bot,undefined,async(_,context)=>{
       assert.equal(context.length,1);
       assert.match(context[0].text,/alone/);
       return {type:"success",reply:value};
-    }),undefined);
+    },reason=>diagnostics.push(reason)),undefined);
+  await decide(config,bot,undefined,async()=>({type:"rate_limited"}),reason=>diagnostics.push(reason));
+  assert.deepEqual(diagnostics,["declined","invalid_format","invalid_scene","rate_limited"]);
 });
