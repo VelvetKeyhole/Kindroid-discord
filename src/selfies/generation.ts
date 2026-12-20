@@ -23,6 +23,7 @@ export interface SelfieRequest extends Subject {
   admin:boolean;
   perspective?:keyof typeof perspectives;
   details?:string;
+  direction?:string;
 }
 
 type Profile={appearance:string;features:string};
@@ -35,12 +36,14 @@ function participants(req:SelfieRequest) {
 }
 
 export function photoPrompt(req:SelfieRequest,profile:Profile,others:Profile[]=[],counts=[3]) {
+  const automatic=req.kind==="solo" || req.kind==="social";
   const group=others.length>0;
   const subjects=participants(req);
   const placements=[[],[],["left","right"],["left","center","right"],["left","center-left","center-right","right"]];
   let start=1;
   const identity=group ? [
     `One photograph of exactly ${subjects.length} distinct people together. Do not swap, blend or duplicate identities.`,
+    automatic?"Follow the chosen composition. Positions are suggestions only.":
     "Use these positions from the viewer's left unless the requested scene specifies another arrangement. The primary subject operates the camera for selfies and mirror shots.",
     ...[profile,...others].map((p,i)=>{
       const end=start+counts[i]-1;
@@ -51,12 +54,14 @@ export function photoPrompt(req:SelfieRequest,profile:Profile,others:Profile[]=[
     })
   ] : ["Prioritize image one for facial identity. Use image two for body proportions."+(counts[0]===3?" Use image three for facial angles.":"")];
   return [
-    perspectives[req.perspective??"selfie"],
+    automatic?"Follow the chosen photographic composition.":perspectives[req.perspective??"selfie"],
     ...identity,
     req.kind==="solo"?"Show exactly one person, the referenced Kin alone. No other people.":"",
+    automatic?"Use references for identity. Preserve facial features, body proportions, skin tone, tattoos and distinctive traits. Follow the chosen wardrobe and hair styling independently of the reference outfits.":
     "Preserve facial identity, body proportions, hairstyle, tattoos, skin tone and distinguishing features.",
     ...(!group?[profile.appearance,profile.features]:[]),
     req.details || (group?"Capture a natural moment together.":"Create a natural photograph that suits the person in the references."),
+    automatic?req.direction:"",
   ].filter(Boolean).join("\n");
 }
 

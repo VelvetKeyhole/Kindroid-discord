@@ -19,7 +19,7 @@ test("direct human only, shared-character decision or abstention",async()=>{
     assert.equal(context[0].text,message.content);
     assert.equal(context[1].text,reply);
     return {type:"success",reply:'{"scene":"Baking together"}'};
-  }),{scene:"Baking together",caption:undefined});
+  }),{scene:"Baking together",direction:"",caption:undefined});
   for(const caption of [null,42,"","@everyone","x".repeat(2001),"No witnesses."]){
     const photo=await decide(config,bot,undefined,async()=>({type:"success",reply:JSON.stringify({scene:"Baking",caption})}));
     assert.equal(photo.scene,"Baking");
@@ -56,9 +56,20 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   t.mock.method(require("../dist/kindroidAPI"),"callKindroidAI",async(code,context)=>{
     offers.push(code);
     if(context.length===1)assert.match(context[0].text,/painting/);
-    return {type:"success",reply:code===b?"SKIP":JSON.stringify({scene:"painting",caption:context.length===1?"Found my muse.":"You owe me a clean apron."})};
+    const solo=context.length===1;
+    return {type:"success",reply:code===b?"SKIP":JSON.stringify({scene:"painting",
+      styling:solo?"indigo linen, hair swept back":"yellow apron",
+      environment:solo?"rooftop at dusk":"sunlit workshop",
+      camera:solo?"low angle full length":"over the shoulder",
+      caption:solo?"Found my muse.":"You owe me a clean apron."})};
   });
-  t.mock.method(require("../dist/selfies/generation"),"generateSelfie",async(_,key,id,req)=>{assert.equal(req.details,"painting");return [id,req.kind,req.requester];});
+  t.mock.method(require("../dist/selfies/generation"),"generateSelfie",async(_,key,id,req)=>{
+    assert.equal(req.details,"painting");
+    assert.equal(req.direction,req.kind==="solo"
+      ?"Styling: indigo linen, hair swept back\nEnvironment: rooftop at dusk\nCamera: low angle full length"
+      :"Styling: yellow apron\nEnvironment: sunlit workshop\nCamera: over the shoulder");
+    return [id,req.kind,req.requester];
+  });
   t.mock.method(require("../dist/selfies/members"),"finishDelivery",async(_,id,ok)=>completed.push(ok));
   startPhotos(accounts,db,Buffer.alloc(32));
   await Promise.all(accounts.map(({client})=>offerSolo(client,"painting")));

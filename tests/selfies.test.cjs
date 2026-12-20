@@ -443,14 +443,17 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await finishDelivery(db,next.requestId,false);
     const {kinSlot}=require("../dist/selfies/generation");
     const beforeSocial=await allowance(db,user.id);
-    const social={...photo,kind:"social",details:"Making pasta together",requestId:"888888888888888895",companions:[photo.companions[0]]};
-    const solo={...social,kind:"solo",details:"Tasting pasta alone",companions:[],requester:vincent,requestId:"888888888888888896"};
+    const social={...photo,kind:"social",details:"Making pasta together",direction:"Green apron\nCourtyard\nOver the shoulder",requestId:"888888888888888895",companions:[photo.companions[0]]};
+    const solo={...social,kind:"solo",details:"Tasting pasta alone",direction:"Red silk shirt\nHarbor\nFull-length portrait",companions:[],requester:vincent,requestId:"888888888888888896"};
     await assert.rejects(reserve(db,social),/opt in/);
     await memberProfile(db,user,"Changed","social");
     await assert.rejects(reserve(db,{...social,requester:guest.id}));
     await assert.rejects(reserve(db,{...solo,companions:social.companions}));
     network.mock.mockImplementation(async(_,opts)=>{
       const files=opts.body.getAll("image[]");
+      const prompt=opts.body.get("prompt");
+      assert.ok(prompt.includes(files.length===5?social.direction:solo.direction));
+      assert.doesNotMatch(prompt,/arm's length|front-facing phone/);
       if(files.length===5) assert.deepEqual(Buffer.from(await files[3].arrayBuffer()),await manager.view(user.id,"face",1));
       else {assert.equal(files.length,3);assert.match(opts.body.get("prompt"),/exactly one person/);}
       return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}]})};
