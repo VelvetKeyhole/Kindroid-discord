@@ -54,6 +54,13 @@ export function coordinator(admins:Set<string>,join=joinVoiceChannel,ask=callKin
   let owner:string|undefined;
   let lastSpeech="";
   let epoch=0;
+  // Both clients see the same chat. Ignore bot transcript echoes and deduplicate by message ID.
+  function chat(message:import("discord.js").Message){
+    if(message.guildId!==guildId || message.author.bot || message.webhookId || message.system ||
+      !message.content.trim() || ![...seats.values()].some(s=>s.room.id===message.channelId && ready(s)))return;
+    turns.chat(message.id,{username:speakerName(message.member?.displayName??message.author.username,message.author.id),
+      text:message.content});
+  }
   function ready(s:Seat){
     return seats.get(s.id)===s && s.connection.state.status===State.Ready &&
       s.connection.joinConfig.channelId===s.room.id && s.room.speakable && s.room.viewable &&
@@ -88,6 +95,7 @@ export function coordinator(admins:Set<string>,join=joinVoiceChannel,ask=callKin
   function close(s?:Seat){
     if(!s || seats.get(s.id)!==s)return;
     seats.delete(s.id);
+    s.client.off("messageCreate",chat);
     s.abort.abort();s.player.stop(true);
     turns.remove(s.id);
     detach(s);
@@ -141,8 +149,11 @@ export function coordinator(admins:Set<string>,join=joinVoiceChannel,ask=callKin
     }
   }
   async function respond(lines:ConversationMessage[],signal:AbortSignal,valid:()=>boolean,typed?:{seat:Seat;id:string;name:string}){
-    if(busy || !idle())return "Already answering.";
     const context=turns;
+    if(!typed && valid() && !signal.aborted)context.remember(lines);
+    if(busy || !idle())return "Already answering.";
+    if(typed)context.remember(lines);
+    const initial=[...context.history];
     const current=()=>context===turns && !signal.aborted && valid();
     const available=[...seats.values()].filter(s=>ready(s)&&s.voice).map(s=>s.id);
     const target=context.choose(lines,available,typed?.seat.id);
@@ -159,9 +170,10 @@ export function coordinator(admins:Set<string>,join=joinVoiceChannel,ask=callKin
         if(!s || !s.voice || !ready(s) || !current())break;
         const active=()=>current() && ready(s);
         const input=round?[]:lines;
-        const result=await ask(s.config.sharedAiCode,[...context.history,...input],s.config.enableFilter,true);
+        const result=await ask(s.config.sharedAiCode,round?[...context.history]:initial,s.config.enableFilter,true);
         if(result.type!=="success" || !result.reply.trim())return "Kindroid did not return a reply.";
         if(!active())return "Voice session changed. Cancelled.";
+        context.record(input,s.id,result.reply);
         const posted=display(s.room,s.id,voices.get(s.id)!,result.reply,active,
           typed?typed.id+"-reply-"+round:undefined).catch(()=>{displayFailed=true;});
         const audio=await speak(s.voice,result.reply,AbortSignal.any([signal,s.abort.signal]));
@@ -170,7 +182,6 @@ export function coordinator(admins:Set<string>,join=joinVoiceChannel,ask=callKin
         s.player.play(createAudioResource(audio,{inputType:StreamType.OggOpus}));
         await entersState(s.player,AudioPlayerStatus.Playing,15000);
         if(!active())return "Session ended.";
-        context.record(input,s.id,result.reply);
         await posted;
         next=round===0?context.banter(s.id,result.reply):undefined;
         if(next && seats.has(next))await entersState(s.player,AudioPlayerStatus.Idle,120000);
@@ -195,6 +206,9 @@ export function coordinator(admins:Set<string>,join=joinVoiceChannel,ask=callKin
     if(action==="leave"){close(seat);return "Disconnected.";}
     if(action==="status")return (seat?.connection.state.status??"Offline")+
       (stopCapture?". Listening active. ":listener?". Listening starting. ":". Listening off. ")+
+      (listener?"Receiver: "+voices.get(listener.id)+". ":"")+
+      (seat?"Self-deaf: "+(seat.room.guild?.members.me?.voice.selfDeaf??"unknown")+
+        ". Server-deaf: "+(seat.room.guild?.members.me?.voice.serverDeaf??"unknown")+". ":"")+
       (available?"Speech configured.":"Speech needs ELEVENLABS_API_KEY and VOICE_IDS.")+
       " In room: "+([...seats.keys()].map(k=>voices.get(k)).join(", ")||"none")+
       (lastSpeech?". Last microphone result: "+lastSpeech:"");
@@ -208,6 +222,7 @@ export function coordinator(admins:Set<string>,join=joinVoiceChannel,ask=callKin
       const player=createAudioPlayer();
       const s={id,room,config,voice,connection:c,client:i.client,player,abort:new AbortController()};
       seats.set(id,s);
+      s.client.on("messageCreate",chat);
       player.on("error",()=>console.warn("[voice] playback failed"));
       c.on("error",()=>console.warn("[voice] connection error"));
       c.on(State.Destroyed,()=>close(s));

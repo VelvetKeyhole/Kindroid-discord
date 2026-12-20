@@ -19,6 +19,16 @@ export function addressed(text:string) {
 
 export class VoiceTurns {
   history:ConversationMessage[]=[];
+  private seen=new Set<string>();
+  remember(lines:ConversationMessage[]){
+    this.history=[...this.history,...lines].slice(-30);
+  }
+  chat(id:string,line:ConversationMessage){
+    if(this.seen.has(id))return;
+    this.seen.add(id);
+    if(this.seen.size>100)this.seen.delete(this.seen.values().next().value!);
+    this.remember([line]);
+  }
   private focus=new Map<string,string>();
   private last?:string;
   choose(lines:ConversationMessage[],ids:string[],preferred?:string){
@@ -35,7 +45,7 @@ export class VoiceTurns {
   record(lines:ConversationMessage[],id:string,text:string){
     this.last=id;
     for(const line of lines) this.focus.set(line.username,id);
-    this.history=[...this.history,...lines,{username:voices.get(id)!,text}].slice(-30);
+    this.remember([{username:voices.get(id)!,text}]);
   }
   remove(id:string){
     if(this.last===id)this.last=undefined;

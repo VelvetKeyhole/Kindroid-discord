@@ -11,7 +11,7 @@ test("manual deafened voice pilot, identity, recovery and no paid retry",async t
   const id=process.env.VOICE_BOT_ID||"1549286701933789214";
   const posts=[];
   const channel={id:"room",guild:{members:{me:{displayName:"Vincent",voice:{}}}},send:async p=>{posts.push(p);return {id:String(posts.length)};},viewable:true,joinable:true,speakable:true,type:ChannelType.GuildVoice};
-  const interaction=action=>({id:"interaction",applicationId:id,client:{user:{id}},guildId:"1543388507756691548",
+  const interaction=action=>({id:"interaction",applicationId:id,client:Object.assign(new EventEmitter(),{user:{id}}),guildId:"1543388507756691548",
     memberPermissions:{has:()=>true},guild:{members:{}},member:{displayName:"Owner",voice:{channel,channelId:"room"}},
     user:{id:"admin"},inCachedGuild:()=>true,options:{getSubcommand:()=>action,getString:()=>"Question"}});
   const c=Object.assign(new EventEmitter(),{state:{status:S.Ready},subscribe(){},destroy(){this.state.status=S.Destroyed;}});
