@@ -10,7 +10,7 @@ test("manual deafened voice pilot, identity, recovery and no paid retry",async t
   t.after(()=>{if(previous===undefined)delete process.env.ELEVENLABS_API_KEY;else process.env.ELEVENLABS_API_KEY=previous;});
   const id=process.env.VOICE_BOT_ID||"1549286701933789214";
   const posts=[];
-  const channel={id:"room",guild:{members:{me:{displayName:"Vincent"}}},send:async p=>{posts.push(p);return {id:String(posts.length)};},viewable:true,joinable:true,speakable:true,type:ChannelType.GuildVoice};
+  const channel={id:"room",guild:{members:{me:{displayName:"Vincent",voice:{}}}},send:async p=>{posts.push(p);return {id:String(posts.length)};},viewable:true,joinable:true,speakable:true,type:ChannelType.GuildVoice};
   const interaction=action=>({id:"interaction",applicationId:id,client:{user:{id}},guildId:"1543388507756691548",
     memberPermissions:{has:()=>true},guild:{members:{}},member:{displayName:"Owner",voice:{channel,channelId:"room"}},
     user:{id:"admin"},inCachedGuild:()=>true,options:{getSubcommand:()=>action,getString:()=>"Question"}});
@@ -34,7 +34,7 @@ test("manual deafened voice pilot, identity, recovery and no paid retry",async t
   channel.joinable=false;
   await Promise.all([handle(interaction("ask")),handle(interaction("ask"))]);
   assert.equal(ask.mock.callCount(),1);
-  assert.equal(ask.mock.calls[0].arguments[1][0].username,"Owner");
+  assert.match(ask.mock.calls[0].arguments[1][0].username,/^Owner \[/);
   assert.equal(speak.mock.callCount(),1);
   assert.equal(speak.mock.calls[0].arguments[1],"reply");
   assert.deepEqual(posts.map(p=>p.content),["**Owner**: Question","**Vincent**: reply"]);

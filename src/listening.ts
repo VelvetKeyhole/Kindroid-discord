@@ -31,6 +31,10 @@ export function transcriptionFailure(error:unknown) {
   return "Transcription unavailable.";
 }
 
+export function speakerName(name:string,id:string){
+  return name+" ["+createHash("sha256").update(id).digest("hex").slice(0,12)+"]";
+}
+
 type Speaker={name:string;bot:boolean};
 type Options={
   receiver:VoiceReceiver;
@@ -91,7 +95,7 @@ export function listen({receiver,bot,member,available,reply,report,transcript,re
             if(user && text.trim() && !signal.aborted){
               audio.fill(0);
               await transcript?.(user.name,text).catch(()=>report?.("Transcript could not be posted."));
-              return {username:user.name+" ["+createHash("sha256").update(id).digest("hex").slice(0,12)+"]",text};
+              return {username:speakerName(user.name,id),text};
             }
           } catch(error) {
             if(!signal.aborted){
