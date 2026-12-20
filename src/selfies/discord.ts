@@ -6,6 +6,7 @@ import {check} from "./registry";
 import {selfieRoster} from "./roster";
 import type {Pool} from "pg";
 import {generateSelfie, ImageFailure, perspectives, ReservationDenied, SelfieRequest} from "./generation";
+import {registerGallery} from "./gallery";
 import {startPhotos} from "./initiated";
 import type {BotConfig} from "../types";
 import {spendingReport} from "./accounting";
@@ -207,6 +208,7 @@ export async function startSelfiePilot(clients:Client[],accounts:{client:Client;
     throw Error("Registry key verification failed");
   }
   startPhotos(accounts,pool,key);
+  void registerGallery(clients,pool,admins).catch(()=>console.warn("[gallery] registration failed"));
   for(const client of clients){
     const register=()=>void registerKin(client,pool,key,admins).catch(()=>
       console.warn("[selfie] registration unavailable",client.user?.id));

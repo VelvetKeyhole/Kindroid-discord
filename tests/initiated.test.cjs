@@ -41,14 +41,19 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   const [a,b]=selfieRoster.keys();
   const guildId="1543388507756691548";
   const posts=[],completed=[],offers=[];
+  const gallery="111111111111111111";
+  let eliminated=false;
   const env={...process.env};
+  process.env.BEYOND_THE_VILLA_CHANNEL_ID=gallery;
   t.after(()=>{process.env=env;});
   process.env.OPENAI_API_KEY="mock";
   process.env.KINDROID_INFER_URL="https://api.kindroid.ai/v1/discord-bot";
   const accounts=[a,b].map(id=>({config:{sharedAiCode:id},client:{user:{id},isReady:()=>true,
-    channels:{cache:{get:channel=>({type:0,guildId,permissionsFor:()=>({has:()=>true}),
+    channels:{cache:{get:channel=>({type:0,guildId,guild:{roles:{everyone:{}}},
+      permissionOverwrites:{cache:new Map([[guildId,{deny:{has:()=>true},allow:{bitfield:0n}}]])},permissionsFor:()=>({has:()=>true}),
       send:async payload=>{assert.deepEqual(payload.allowedMentions.parse,[]);posts.push([channel,payload.files[0],payload.content]);return {createdAt:new Date()};}})}}}}));
   const db={connect:async()=>({query(){},release(){}}),query:async(sql,args)=>{
+    if(sql.includes("eliminated_islanders"))return {rows:eliminated?[{bot_id:a}]:[]};
     if(sql.includes("FROM held"))return {rows:[{available:true}]};
     if(sql.includes("proactive_control"))return {rowCount:1};
     return {rows:args.filter(Boolean).map(bot_id=>({bot_id,revision:1}))};
@@ -80,4 +85,11 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   assert.deepEqual(offers,[a,b,a]);
   assert.deepEqual(posts,[[channelId,[a,"solo",a],"Found my muse."],[channelId,[a,"social","human"],"You owe me a clean apron."]]);
   assert.deepEqual(completed,[true,true]);
+  eliminated=true;
+  await offerSolo(accounts[0].client,"painting");
+  assert.deepEqual(posts[2],[gallery,[a,"solo",a],"Found my muse."]);
+  delete process.env.BEYOND_THE_VILLA_CHANNEL_ID;
+  await offerSolo(accounts[0].client,"painting");
+  assert.equal(offers.length,4);
+  assert.equal(posts.length,3);
 });

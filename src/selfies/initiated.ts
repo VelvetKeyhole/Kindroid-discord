@@ -7,6 +7,7 @@ import {conversationSetting} from "../proactive";
 import {sensitiveContext} from "../autonomy";
 import {selfieRoster} from "./roster";
 import {generateSelfie,kinSlot,ReservationDenied} from "./generation";
+import {galleryAccess,galleryId,soloDestination} from "./gallery";
 import {finishDelivery} from "./members";
 
 type Account={client:Client;config:BotConfig};
@@ -34,9 +35,9 @@ export function directPartner(m:Message,bot:string,reply:string){
   return m.author.id;
 }
 
-export async function decide(config:BotConfig,bot:string,exchange?:Exchange,ask=callKindroidAI,report:(reason:string)=>void=()=>{},activity?:string){
+export async function decide(config:BotConfig,bot:string,exchange?:Exchange,ask=callKindroidAI,report:(reason:string)=>void=()=>{},activity?:string,beyond=false){
   const kin=selfieRoster.get(bot)!;
-  const setting=conversationSetting(kin.channel);
+  const setting=beyond?"Beyond the Villa, away from the active villa":conversationSetting(kin.channel);
   const context:ConversationMessage[]=[];
   if(exchange) context.push({username:"Conversation partner",text:exchange.message.content.replace(/<@!?\d+>/g,kin.name)},
     {username:kin.name,text:exchange.reply});
@@ -78,11 +79,14 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
     if(!client.isReady() || !process.env.OPENAI_API_KEY) return log("client_or_key_unavailable");
     const bot=client.user.id;
     const kin=selfieRoster.get(bot)!;
-    const channel=client.channels.cache.get(kin.channel);
+    const destination=exchange?kin.channel:await soloDestination(pool,bot);
+    if(!destination)return log("gallery_unconfigured");
+    const beyond=destination===galleryId();
+    const channel=client.channels.cache.get(destination);
     if(channel?.type!==ChannelType.GuildText || channel.guildId!==guild) return log("channel_unavailable");
     const partner=exchange && directPartner(exchange.message,bot,exchange.reply);
     if(exchange && !partner)return log("not_direct_or_sensitive");
-    const permitted=()=>client.isReady() && channel.permissionsFor(client.user)?.has(["ViewChannel","SendMessages","AttachFiles"]);
+    const permitted=()=>client.isReady() && (!beyond || galleryAccess(client)==="ready") && channel.permissionsFor(client.user)?.has(["ViewChannel","SendMessages","AttachFiles"]);
     if(!permitted())return log("permissions");
     if(busy.has(bot))return log("busy");
     if(new URL(process.env.KINDROID_INFER_URL!).href!=="https://api.kindroid.ai/v1/discord-bot") return log("routing");
@@ -99,11 +103,12 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
       if(rows.length!==(partner?2:1))return log("member_consent_or_references");
       stage="decision";
       log("offered");
-      const decision=await decide(config,bot,exchange,callKindroidAI,log,activity);
+      const decision=await decide(config,bot,exchange,callKindroidAI,log,activity,beyond);
       if(!decision)return;
       const {scene,caption}=decision;
       log("accepted");
-      if(!permitted())return log("permissions");
+      const stillRouted=async()=>permitted() && (!!exchange || await soloDestination(pool,bot)===destination);
+      if(!await stillRouted())return log("route_changed");
       stage="generation";
       const requestId=exchange?.message.id??String(Date.now())+randomInt(100000,1000000);
       const db=await pool.connect();
@@ -115,7 +120,7 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
           companions:partner?[{bot:partner,revision:rows.find(r=>r.bot_id===partner).revision}]:[]
         });
       } finally { db.release(); }
-      if(!permitted()){ await finishDelivery(pool,requestId,false); return; }
+      if(!await stillRouted().catch(()=>false)){ await finishDelivery(pool,requestId,false); return log("route_changed"); }
       stage="delivery";
       let posted;
       try {

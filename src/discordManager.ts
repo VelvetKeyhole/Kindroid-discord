@@ -18,6 +18,7 @@ import { supplementConversation } from "./memoryContext";
 import { MemoryExtractionWorker } from "./memoryExtraction";
 import { createMemoryDiagnostic, logMemoryDiagnostic } from "./memoryDiagnostics";
 import type { Reactions } from "./autonomy";
+import { galleryId } from "./selfies/gallery";
 import { offerSocial } from "./selfies/initiated";
 import { isProactivePost } from "./proactivePayload";
 
@@ -200,6 +201,7 @@ async function createDiscordClientForBot(
 
   // Handle incoming messages
   client.on("messageCreate", (message: Message) => {
+    if (message.channelId === galleryId()) return;
     // If the message is from the same bot, skip (avoid self-mention loops)
     if (message.author.bot && (message.author.id === client.user?.id || isProactivePost(message))) {
       return;
