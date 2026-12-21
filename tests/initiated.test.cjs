@@ -28,14 +28,14 @@ test("direct human only, shared-character decision or abstention",async()=>{
   const fenced=await decide(config,bot,{message,reply},async()=>({type:"success",reply:'```json\n{"scene":"laughing over coffee"}\n```'}));
   assert.equal(fenced.scene,"laughing over coffee");
   const diagnostics=[];
-  for(const value of ["SKIP","plain dialogue","{}"])
+  for(const value of ["SKIP","SKIP.","plain dialogue","{}"])
     assert.equal(await decide(config,bot,undefined,async(_,context)=>{
       assert.equal(context.length,1);
       assert.match(context[0].text,/alone/);
       return {type:"success",reply:value};
     },reason=>diagnostics.push(reason)),undefined);
   await decide(config,bot,undefined,async()=>({type:"rate_limited"}),reason=>diagnostics.push(reason));
-  assert.deepEqual(diagnostics,["declined","invalid_format","invalid_scene","rate_limited"]);
+  assert.deepEqual(diagnostics,["declined","declined","invalid_format","invalid_scene","rate_limited"]);
 });
 
 test("independent solo decisions and unsampled direct social delivery",async t=>{
@@ -56,7 +56,7 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
       send:async payload=>{assert.deepEqual(payload.allowedMentions.parse,[]);posts.push([channel,payload.files[0].metadata,payload.content]);return {createdAt:new Date()};}})}}}}));
   const db={connect:async()=>({query(){},release(){}}),query:async(sql,args)=>{
     if(sql.startsWith("SELECT bot_id FROM selfie_private.eliminated_islanders"))return {rows:eliminated?[{bot_id:a}]:[]};
-    if(sql.includes("FROM held"))return {rows:[{available:true}]};
+    if(sql.includes("FROM held"))return {rows:[{reason:"eligible"}]};
     if(sql.includes("proactive_control"))return {rowCount:1};
     return {rows:args.slice(0,2).filter(Boolean).map(bot_id=>({bot_id,revision:1}))};
   }};

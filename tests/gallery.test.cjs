@@ -8,6 +8,42 @@ const {Proactive}=require("../dist/proactive");
 const {directPartner}=require("../dist/selfies/initiated");
 const villa="1575498734324818000",gallery="111111111111111111",guild="1543388507756691548";
 
+test("admin gallery requests defer before lookup and handle private, public and failed delivery",async t=>{
+  const {handleSelfie}=require("../dist/selfies/discord");
+  const gen=require("../dist/selfies/generation");
+  const env={...process.env};
+  t.after(()=>{process.env=env;});
+  process.env.BEYOND_THE_VILLA_CHANNEL_ID=gallery;
+  const file={attachment:Buffer.from("fixture")},posts=[];
+  let response,deferred=false;
+  const fake=t.mock.method(gen,"generateSelfie",async()=>file);
+  const pool={connect:async()=>{assert.ok(deferred);return {query:async()=>({rows:[{revision:2}]}),release(){}};}};
+  async function run(publicPost,patch={}){
+    deferred=false;
+    await handleSelfie({applicationId:bot,client:{user:{id:bot}},id:"fixture",user:{id:"owner"},
+      guildId:guild,channelId:gallery,commandName:"selfie",memberPermissions:{has:()=>true},
+      channel:{id:gallery,isSendable:()=>true,send:async p=>{posts.push(p);return {};}},
+      options:{getString:k=>k==="visibility"&&publicPost?"public":k==="with"?"1549569676244287598":null},
+      appPermissions:{has:()=>true},deferReply:async p=>{assert.equal(p.flags,64);deferred=true;},
+      reply:async p=>{response=p;},editReply:async p=>{response=p;},...patch},pool,Buffer.alloc(32),new Set(["owner"]));
+  }
+  await run(false,{user:{id:"other"}});
+  assert.match(response.content,/administrator/);
+  await run(true,{appPermissions:{has:p=>p!=="SendMessages"}});
+  assert.match(response.content,/Send Messages/);
+  assert.equal(fake.mock.callCount(),0);
+  await run(false);
+  assert.deepEqual(response.files,[file]);
+  assert.equal(fake.mock.calls[0].arguments[3].kind,"explicit");
+  assert.equal(fake.mock.calls[0].arguments[3].companions[0].bot,"1549569676244287598");
+  await run(true);
+  assert.deepEqual(posts[0].files,[file]);
+  fake.mock.mockImplementation(async()=>{throw new gen.ImageFailure("HTTP 429");});
+  await run(true);
+  assert.match(response.content,/HTTP 429/);
+  assert.equal(posts.length,1);
+});
+
 test("persistent reversible routing with no fallback or cross-group changes",async t=>{
   const db=new PGlite();
   const env={...process.env};
@@ -29,6 +65,12 @@ test("persistent reversible routing with no fallback or cross-group changes",asy
   await db.exec(sql);
   assert.equal(await soloDestination(db,adrian),gallery);
   await assert.rejects(setEliminated(db,"1545618515250122822","admin",true));
+  for(const id of [bot,adrian,"1550315162291015781","1560264232443056158","1580406409038929942","1554503966916739112","1560261609274740777"]){
+    await setEliminated(db,id,"admin",true);
+    assert.equal(await soloDestination(db,id),gallery);
+  }
+  assert.equal(await soloDestination(db,"1545618515250122822"),"1543547520444272690");
+  assert.equal(await soloDestination(db,"1566677727313006654"),villa);
   await setEliminated(db,bot,"admin",false);
   assert.equal(await soloDestination(db,bot),villa);
 });

@@ -70,11 +70,12 @@ export async function decide(config:BotConfig,bot:string,exchange?:Exchange,ask=
   context.push({username:"Application (not a participant)",text:instruction,timestamp:new Date().toISOString()});
   const result=await ask(config.sharedAiCode,context,config.enableFilter,true);
   if(result.type!=="success"){report("rate_limited");return;}
-  if(result.reply?.trim().toUpperCase()==="SKIP"){report("declined");return;}
   let decision;
   const raw=result.reply?.trim()??"";
   const fenced=/^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(raw);
-  try { decision=JSON.parse(fenced?.[1]??raw); } catch { report("invalid_format");return; }
+  const payload=(fenced?.[1]??raw).trim();
+  if(/^"?SKIP"?[.!]?$/i.test(payload)){report("declined");return;}
+  try { decision=JSON.parse(payload); } catch { report("invalid_format");return; }
   const {scene,caption}=decision??{};
   if(typeof scene==="string" && scene.trim() && scene.length<=800 && !/@|https?:|<#[0-9]/i.test(scene)) {
     const direction=[["Styling",decision.styling],["Environment",decision.environment],["Camera",decision.camera]]
@@ -111,7 +112,7 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
     busy.add(bot);
     let stage="eligibility";
     try {
-      if(!await kinSlot(pool,bot,kind)) return log("budget_limit_or_control");
+      if(!await kinSlot(pool,bot,kind,undefined,log))return;
       if(!(await pool.query("SELECT singleton FROM proactive_control WHERE singleton AND NOT paused")).rowCount) return log("proactive_pause");
       const {rows}=await pool.query(`SELECT bot_id,revision FROM selfie_private.identities i
         WHERE (bot_id=$1 OR (bot_id=$2 AND member_name IS NOT NULL AND opted_in_at IS NOT NULL AND social_consent_at IS NOT NULL

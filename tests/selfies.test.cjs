@@ -200,6 +200,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await db.exec(await readFile("migrations/selfie-initiated.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-islanders.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-gallery.sql","utf8"));
+  await db.exec(await readFile("migrations/selfie-usage-reset.sql","utf8"));
   const key=randomBytes(32),actor="333333333333333333",bot="111111111111111111",other="222222222222222222";
   const admin=(id=actor,secret=key)=>new ReferenceAdmin(db,secret,id,new Set([actor]),new Set([bot,other]));
   const tile=background=>sharp({create:{width:160,height:160,channels:3,background}})
@@ -502,6 +503,24 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     assert.equal(await kinSlot(db,carl,"solo"),false);
     await db.exec("UPDATE selfie_private.control SET lifetime_cents=4500");
     assert.deepEqual(await allowance(db,user.id),beforeSocial);
+    const reset="INSERT INTO selfie_private.kin_usage_resets(chicago_day) VALUES ((now() AT TIME ZONE 'America/Chicago')::date) ON CONFLICT DO NOTHING";
+    const ledger=async()=> (await db.query("SELECT sum(reserved_cents),count(delivered_at) FROM selfie_private.requests")).rows;
+    const totals=await ledger();
+    await db.exec(reset);
+    await db.close();
+    db=new PGlite(folder);
+    assert.deepEqual(await ledger(),totals);
+    assert.ok(await kinSlot(db,vincent,"solo"));
+    assert.equal(await kinSlot(db,vincent,"social"),false);
+    await setEliminated(db,vincent,actor,false);
+    for(const requestId of ["888888888888888901","888888888888888902"]){
+      await generateSelfie(db,key,vincent,{...solo,requestId,details:"Coffee "+requestId});
+      await finishDelivery(db,requestId,true);
+    }
+    await db.exec(reset);
+    assert.equal(await kinSlot(db,vincent,"solo"),false);
+    assert.ok(await kinSlot(db,vincent,"social"));
+    await setEliminated(db,vincent,actor,true);
     await db.exec("UPDATE selfie_private.requests SET delivered_at=delivered_at-interval '1 day' WHERE kin_photo IS NOT NULL");
     assert.equal(await kinSlot(db,vincent,"social"),false);
     await assert.rejects(reserve(db,{...social,details:"Fresh scene"}),/unavailable/);
@@ -533,6 +552,7 @@ test("non-eliminated registered Kins have two independent daily slots per automa
       false paused,25 reserve_cents,4500 lifetime_cents;
     CREATE TABLE selfie_private.requests(bot_id text,kin_photo text,delivery_pending boolean DEFAULT false,
       delivered_at timestamptz DEFAULT now(),scene_hash text,reserved_cents int DEFAULT 25);`);
+  await db.exec(await readFile("migrations/selfie-usage-reset.sql","utf8"));
   for(const bot of selfieRoster.keys()){
     for(const kind of ["solo","social"]){
       for(let count=0;count<2;count++){

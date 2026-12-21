@@ -57,19 +57,25 @@ const publicNotice="Original reference files stay private. Finished photos reque
   "Use /selfie-profile → Withdraw to stop future use of your likeness. Existing posts remain visible.";
 const communityNotice="Other registered community members and administrators can select you by name and use your approved references with OpenAI for group photos without asking you each time. ";
 
+function manualChannel(home:string,channel:string,admin:boolean){
+  return channel===home || (admin && channel===galleryId());
+}
+
 export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key:Buffer,
   admins:ReadonlySet<string>) {
   const bot=i.client.user.id;
   const kin=selfieRoster.get(bot);
   if (!["selfie","selfie-cost","selfie-profile","selfie-grant"].includes(i.commandName) || !kin || i.applicationId!==bot) return;
   const admin=admins.has(i.user.id) && !!i.memberPermissions?.has("Administrator");
-  if (i.guildId!==server || i.channelId!==kin.channel || !i.appPermissions?.has("ViewChannel") ||
+  const manual=i.commandName==="selfie";
+  if (i.guildId!==server || !(manual?manualChannel(kin.channel,i.channelId,admin):i.channelId===kin.channel) || !i.appPermissions?.has("ViewChannel") ||
       (["selfie-cost","selfie-grant"].includes(i.commandName) && !admin) || i.user.bot) {
     console.warn("[selfie]",bot,"authorization_denied");
-    await i.reply({content:"Use this Kin's approved channel with bot channel access. Costs are administrator-only.",flags:MessageFlags.Ephemeral});
+    await i.reply({content:i.channelId===galleryId()?"Only authorized administrators can use /selfie here. Check View Channel access.":"Use this Kin's approved channel with bot channel access. Costs are administrator-only.",flags:MessageFlags.Ephemeral});
     return;
   }
   await i.deferReply({flags:MessageFlags.Ephemeral});
+  if(manual)console.info("[selfie] acknowledged",bot,i.channelId);
   if(i.commandName==="selfie-grant"){
     const target=i.options.getUser("member",true);
     const amount=i.options.getInteger("amount")??1;
@@ -145,7 +151,7 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
       throw new ReservationDenied(admin?"Choose Private or Public.":"Member photos are public. Leave visibility blank.");
     const publish=!admin || visibility==="public";
     const room=i.channel;
-    if(publish && (!room || room.id!==kin.channel || !room.isSendable() ||
+    if(publish && (!room || room.id!==i.channelId || !room.isSendable() ||
       !posting.every(p=>i.appPermissions?.has(p))))
       throw new ReservationDenied("I need View Channel, Send Messages and Attach Files here to post photos.");
     const db=await pool.connect();
@@ -176,10 +182,12 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
     delivering=true;
     if(!publish){
       await i.editReply({files:[file],allowedMentions:{parse:[]}});
+      console.info("[selfie] private delivered",bot,i.channelId);
       return;
     }
-    check(room && room.id===kin.channel && room.isSendable());
+    check(room && room.id===i.channelId && room.isSendable());
     const post=await room.send({files:[file],allowedMentions:{parse:[]},nonce:i.id,enforceNonce:true});
+    console.info("[selfie] public delivered",bot,i.channelId);
     // A failed ephemeral receipt must never release a successfully posted allowance.
     if(!admin) await finishDelivery(pool,i.id,true,post.createdAt).catch(()=>console.warn("[selfie] delivered, allowance pending",i.id));
     await i.editReply({content:"Photo posted publicly in this channel."}).catch(()=>console.warn("[selfie] receipt failed"));
@@ -189,7 +197,9 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
       : error instanceof ImageFailure ? error.message+" No automatic retry."
       : delivering ? "Image generated but Discord delivery was not confirmed. Check /selfie-cost before retrying."
       : "Could not validate the request or access the registry. Check /selfie-cost before retrying.";
-    console.warn("[selfie]",bot,error instanceof ReservationDenied?"request denied":"request failed");
+    console.warn("[selfie]",bot,i.channelId,error instanceof ReservationDenied?"request denied":
+      error instanceof ImageFailure?"generation failed "+(error.message.match(/^HTTP \d+/)?.[0]??"unconfirmed"):
+      delivering?"delivery failed":"validation failed");
     const message=admin ? content : delivering ? "Public delivery failed. No daily photo used."
       : error instanceof ReservationDenied || error instanceof ImageFailure ? content
       : "Photo unavailable. Please contact an administrator.";
@@ -231,9 +241,35 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
     const kin=selfieRoster.get(bot);
     if(!kin) return;
     const guild=await client.guilds.fetch(server);
-    const channel=await guild.channels.fetch(kin.channel);
-    check(channel?.viewable);
-    console.info("[selfie] public permissions",bot,posting.every(p=>channel.permissionsFor(client.user!)?.has(p)));
+    // Guild commands must stay responsive when elimination removes home-channel access.
+    const channel=guild.channels.cache.get(kin.channel);
+    console.info("[selfie] public permissions",bot,posting.every(p=>channel?.permissionsFor(client.user!)?.has(p)));
+    client.on("interactionCreate",i=>{
+      if(i.applicationId!==bot || i.guildId!==server)return;
+      if(i.isAutocomplete() && i.commandName==="selfie"){
+        const admin=admins.has(i.user.id) && !!i.memberPermissions?.has("Administrator");
+        const field=i.options.getFocused(true);
+        if(i.guildId!==server || !manualChannel(kin.channel,i.channelId,admin) || i.user.bot || !i.appPermissions?.has("ViewChannel")){
+          void i.respond([]).catch(()=>{});
+        } else if(field.name==="visibility"){
+          void i.respond(admin?[{name:"Private",value:"private"},{name:"Public",value:"public"}]:[]).catch(()=>{});
+        } else if(selections.includes(field.name)){
+          const selected=selections.filter(n=>n!==field.name).map(n=>i.options.getString(n)??"");
+          void communityMembers(pool,i.user.id,admin).catch(()=>[]).then(rows=>{
+            const members=rows.map(m=>({...m,member_name:guild.members.cache.get(m.bot_id)?.displayName??m.member_name}));
+            return i.respond(choices(bot,String(field.value),members,selected));
+          }).catch(()=>{});
+        }
+      }
+      if(i.isChatInputCommand() && ["selfie","selfie-profile","selfie-cost","selfie-grant"].includes(i.commandName))
+        void handleSelfie(i,pool,key,admins).catch(async error=>{
+          const code=typeof error?.code==="number"?error.code:"unknown";
+          console.warn("[selfie] interaction failed",bot,i.channelId,code);
+          const content="Could not confirm the photo request. Check /selfie-cost before retrying.";
+          if(i.deferred && !i.replied)await i.editReply({content}).catch(()=>{});
+          else if(!i.replied)await i.reply({content,flags:MessageFlags.Ephemeral}).catch(()=>{});
+        });
+    });
     const definition=selfieCommand(bot).toJSON();
     const existing=(await guild.commands.fetch()).find(c=>c.name==="selfie" && c.type===1);
     const command=existing ? await guild.commands.edit(existing.id,definition)
@@ -251,44 +287,21 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
     check(details && !("choices" in details && details.choices?.length));
     const option=verified.options.find(o=>o.name==="perspective");
     check(option && "choices" in option && option.choices?.map(c=>c.value).join()===Object.keys(perspectives).join());
-    let grantId:string|undefined,costId:string|undefined,profileId:string|undefined;
-    client.on("interactionCreate",i=>{
-      if(i.isAutocomplete() && i.commandId===command.id){
-        const admin=admins.has(i.user.id) && !!i.memberPermissions?.has("Administrator");
-        const field=i.options.getFocused(true);
-        if(i.guildId!==server || i.channelId!==kin.channel || i.user.bot || !i.appPermissions?.has("ViewChannel")){
-          void i.respond([]).catch(()=>{});
-        } else if(field.name==="visibility"){
-          void i.respond(admin?[{name:"Private",value:"private"},{name:"Public",value:"public"}]:[]).catch(()=>{});
-        } else if(selections.includes(field.name)){
-          const selected=selections.filter(n=>n!==field.name).map(n=>i.options.getString(n)??"");
-          void communityMembers(pool,i.user.id,admin).catch(()=>[]).then(rows=>{
-            const members=rows.map(m=>({...m,member_name:guild.members.cache.get(m.bot_id)?.displayName??m.member_name}));
-            return i.respond(choices(bot,String(field.value),members,selected));
-          }).catch(()=>{});
-        }
-      }
-      if(i.isChatInputCommand() && (i.commandId===command.id || i.commandId===costId || i.commandId===grantId || i.commandId===profileId))
-        void handleSelfie(i,pool,key,admins).catch(()=>console.warn("[selfie] interaction failed"));
-    });
     console.info("[selfie] command verified",bot,kin.channel,"search");
     try {
       const issued=await guild.commands.create(grantCommand.toJSON());
       check(issued.applicationId===bot && issued.defaultMemberPermissions?.bitfield===0n &&
         issued.options[0]?.type===6 && issued.options[1]?.type===4);
-      grantId=issued.id;
       console.info("[selfie] grant registered",bot);
     } catch { console.warn("[selfie] grant unavailable",bot); }
     try {
       const profile=await guild.commands.create(profileCommand.toJSON());
       check(profile.applicationId===bot && profile.defaultMemberPermissions===null);
-      profileId=profile.id;
       console.info("[selfie] profile registered",bot);
     } catch { console.warn("[selfie] profile unavailable",bot); }
     try {
       const cost=await guild.commands.create(costCommand.toJSON());
       check(cost.applicationId===bot && cost.defaultMemberPermissions?.bitfield===0n);
-      costId=cost.id;
       console.info("[selfie] admin cost command registered",bot);
     } catch { console.warn("[selfie] cost command unavailable",bot); }
 }
