@@ -15,16 +15,24 @@ export async function profileConsent(db:Database,id:string) {
 
 // Called only with the authenticated interaction user. No user-supplied target ID.
 export async function memberProfile(db:Database,user:{id:string;bot:boolean;displayName:string},
-  displayName:string,action:string) {
+  displayName:string,action:string,gallery?:string) {
   check(!user.bot && /^[1-9]\d{16,19}$/.test(user.id) && !selfieRoster.has(user.id));
+  if(action==="gallery"){
+    check(gallery && /^[1-9]\d{16,19}$/.test(gallery));
+    const result=await db.query(`UPDATE selfie_private.identities SET gallery_consent_channel=$2
+      WHERE bot_id=$1 AND member_name IS NOT NULL AND opted_in_at IS NOT NULL
+      AND social_consent_at IS NOT NULL RETURNING bot_id`,[user.id,gallery]);
+    return result.rows.length?"Gallery social photos enabled.":"Enable Kin-initiated social photos first.";
+  }
   if(action==="social" || action==="unsocial"){
-    const result=await db.query(`UPDATE selfie_private.identities SET social_consent_at=CASE WHEN $2 THEN now() END
+    const result=await db.query(`UPDATE selfie_private.identities SET social_consent_at=CASE WHEN $2 THEN now() END,
+      gallery_consent_channel=CASE WHEN $2 THEN gallery_consent_channel END
       WHERE bot_id=$1 AND member_name IS NOT NULL AND opted_in_at IS NOT NULL RETURNING bot_id`,[user.id,action==="social"]);
     if(!result.rows.length) return "Register your profile first.";
     return action==="social"?"Kin-initiated public photos enabled for your direct conversations.":"Kin-initiated photos disabled. Other permissions are unchanged.";
   }
   if(action==="withdraw"){
-    await db.query(`UPDATE selfie_private.identities SET social_consent_at=NULL,community_consent_at=NULL,opted_in_at=NULL,generation_revision=NULL
+    await db.query(`UPDATE selfie_private.identities SET social_consent_at=NULL,gallery_consent_channel=NULL,community_consent_at=NULL,opted_in_at=NULL,generation_revision=NULL
       WHERE bot_id=$1 AND member_name IS NOT NULL`,[user.id]);
     return "Future use of your references is disabled. Stored files are not deleted. Requests already sent cannot be recalled.";
   }

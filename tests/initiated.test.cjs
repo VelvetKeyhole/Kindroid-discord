@@ -50,13 +50,13 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   process.env.KINDROID_INFER_URL="https://api.kindroid.ai/v1/discord-bot";
   const accounts=[a,b].map(id=>({config:{sharedAiCode:id},client:{user:{id},isReady:()=>true,
     channels:{cache:{get:channel=>({type:0,guildId,guild:{roles:{everyone:{}}},
-      permissionOverwrites:{cache:new Map([[guildId,{deny:{has:()=>true},allow:{bitfield:0n}}]])},permissionsFor:()=>({has:()=>true}),
-      send:async payload=>{assert.deepEqual(payload.allowedMentions.parse,[]);posts.push([channel,payload.files[0],payload.content]);return {createdAt:new Date()};}})}}}}));
+      permissionOverwrites:{cache:new Map([[guildId,{deny:{has:p=>p!==64n},allow:{bitfield:0n}}],[id,{deny:{has:()=>false},allow:{has:()=>true,bitfield:0n}}]])},permissionsFor:()=>({has:()=>true,any:()=>false}),
+      send:async payload=>{assert.deepEqual(payload.allowedMentions.parse,[]);posts.push([channel,payload.files[0].metadata,payload.content]);return {createdAt:new Date()};}})}}}}));
   const db={connect:async()=>({query(){},release(){}}),query:async(sql,args)=>{
-    if(sql.includes("eliminated_islanders"))return {rows:eliminated?[{bot_id:a}]:[]};
+    if(sql.startsWith("SELECT bot_id FROM selfie_private.eliminated_islanders"))return {rows:eliminated?[{bot_id:a}]:[]};
     if(sql.includes("FROM held"))return {rows:[{available:true}]};
     if(sql.includes("proactive_control"))return {rowCount:1};
-    return {rows:args.filter(Boolean).map(bot_id=>({bot_id,revision:1}))};
+    return {rows:args.slice(0,2).filter(Boolean).map(bot_id=>({bot_id,revision:1}))};
   }};
   t.mock.method(require("../dist/kindroidAPI"),"callKindroidAI",async(code,context)=>{
     offers.push(code);
@@ -73,7 +73,7 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
     assert.equal(req.direction,req.kind==="solo"
       ?"Styling: indigo linen, hair swept back\nEnvironment: rooftop at dusk\nCamera: low angle full length"
       :"Styling: yellow apron\nEnvironment: sunlit workshop\nCamera: over the shoulder");
-    return [id,req.kind,req.requester];
+    return {attachment:Buffer.from("fixture"),metadata:[id,req.kind,req.requester]};
   });
   t.mock.method(require("../dist/selfies/members"),"finishDelivery",async(_,id,ok)=>completed.push(ok));
   startPhotos(accounts,db,Buffer.alloc(32));
@@ -88,8 +88,11 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   eliminated=true;
   await offerSolo(accounts[0].client,"painting");
   assert.deepEqual(posts[2],[gallery,[a,"solo",a],"Found my muse."]);
+  await offerSocial({client:accounts[0].client,id:"124",author:{id:"human"},guildId,channelId,type:0,
+    content:"Let's paint",createdTimestamp:Date.now(),mentions:{roles:new Set(),users:new Set([a])}},"Sure");
+  assert.deepEqual(posts[3],[gallery,[a,"social","human"],"You owe me a clean apron."]);
   delete process.env.BEYOND_THE_VILLA_CHANNEL_ID;
   await offerSolo(accounts[0].client,"painting");
-  assert.equal(offers.length,4);
-  assert.equal(posts.length,3);
+  assert.equal(offers.length,5);
+  assert.equal(posts.length,4);
 });

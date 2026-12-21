@@ -4,7 +4,8 @@ import {groups} from "../autonomy";
 import {selfieRoster} from "./roster";
 
 const guild="1543388507756691548", villa=groups.island.futureChannel;
-const islanders=new Map([...selfieRoster].filter(([,kin])=>kin.channel===villa));
+const adrian="1549569676244287598";
+const islanders=new Map([...selfieRoster].filter(([id,kin])=>kin.channel===villa || id===adrian));
 export const galleryAdmin="1549286701933789214";
 
 export function galleryId(){
@@ -12,11 +13,11 @@ export function galleryId(){
   if(id && /^[1-9]\d{16,19}$/.test(id) && id!==villa && id!==groups.deepspace.futureChannel)return id;
 }
 
-export async function soloDestination(db:Database,bot:string){
+export async function photoDestination(db:Database,bot:string){
   const home=selfieRoster.get(bot)?.channel;
-  if(home!==villa)return home;
+  if(!islanders.has(bot))return home;
   const {rows}=await db.query("SELECT bot_id FROM selfie_private.eliminated_islanders WHERE bot_id=$1",[bot]);
-  return rows.length?galleryId():villa;
+  return rows.length?galleryId():home;
 }
 
 export async function setEliminated(db:Database,bot:string,admin:string,eliminated:boolean){
@@ -32,17 +33,24 @@ export function galleryAccess(client:Client){
   if(!id)return "channel ID missing or invalid";
   const ch=client.channels.cache.get(id);
   if(ch?.type!==ChannelType.GuildText || ch.guildId!==guild || !client.user)return "channel unavailable";
-  const writes=P.SendMessages|P.SendMessagesInThreads|P.CreatePublicThreads|P.CreatePrivateThreads|P.AddReactions;
+  const threads=P.SendMessagesInThreads|P.CreatePublicThreads|P.CreatePrivateThreads;
+  const publishing=P.SendMessages|P.AttachFiles;
+  const writes=threads|publishing;
   const rules=ch.permissionOverwrites.cache;
   if(!rules.get(guild)?.deny.has(writes))return "check @everyone denies";
   if(!ch.permissionsFor(ch.guild.roles.everyone)?.has([P.ViewChannel,P.ReadMessageHistory]))return "check member viewing access";
   for(const rule of rules.values()){
+    if(rule.deny.has(P.AddReactions))return "check reaction denies";
     if(!(rule.allow.bitfield & writes))continue;
-    if(rule.type===OverwriteType.Member && islanders.has(rule.id))continue;
+    if(rule.type===OverwriteType.Member && islanders.has(rule.id) && !(rule.allow.bitfield & threads))continue;
     if(rule.type===OverwriteType.Role && ch.guild.roles.cache.get(rule.id)?.permissions.has(P.Administrator))continue;
     return "check write overrides";
   }
-  if(!ch.permissionsFor(client.user)?.has([P.ViewChannel,P.SendMessages,P.AttachFiles]))return "bot needs View, Send and Attach";
+  if(!ch.permissionsFor(ch.guild.roles.everyone)?.has(P.AddReactions))return "allow member reactions";
+  if(!rules.get(client.user.id)?.allow.has(publishing))return "grant bot Send Messages and Attach Files directly";
+  const effective=ch.permissionsFor(client.user);
+  if(!effective?.has([P.ViewChannel,P.ReadMessageHistory,P.AddReactions,P.SendMessages,P.AttachFiles]) ||
+    effective.any(threads))return "check bot posting, reactions and thread permissions";
   return "ready";
 }
 
@@ -50,11 +58,11 @@ export async function registerGallery(clients:Client[],db:Database,admins:Readon
   const client=clients.find(c=>c.user?.id===galleryAdmin);
   if(!client)return;
   const choices=[...islanders].map(([value,k])=>({name:k.name,value}));
-  const cmd=new SlashCommandBuilder().setName("islander").setDescription("Manage solo photo destinations")
+  const cmd=new SlashCommandBuilder().setName("islander").setDescription("Manage autonomous photo destinations")
     .setDefaultMemberPermissions(0)
     .addSubcommand(s=>s.setName("status").setDescription("List Islanders and gallery access"));
   for(const action of ["eliminate","restore"])cmd.addSubcommand(s=>s.setName(action)
-    .setDescription(action==="restore"?"Return solo photos to Inside the Villa":"Route solo photos exclusively to Beyond the Villa")
+    .setDescription(action==="restore"?"Return autonomous photos to the original channel":"Route autonomous photos exclusively to Beyond the Villa")
     .addStringOption(o=>o.setName("kin").setDescription("Islander").setRequired(true).addChoices(...choices)));
   const server=await client.guilds.fetch(guild);
   const registered=await server.commands.create(cmd.toJSON());
@@ -73,7 +81,7 @@ export async function registerGallery(clients:Client[],db:Database,admins:Readon
       const removed=new Set(rows.map(r=>r.bot_id));
       const report=choices.map(({name,value})=>{
         const bot=clients.find(c=>c.user?.id===value);
-        return name+" — "+(removed.has(value)?"eliminated":"active")+" · gallery: "+(bot?galleryAccess(bot):"offline");
+        return name+" — "+(removed.has(value)?"eliminated · gallery: "+(bot?galleryAccess(bot):"offline"):"active");
       });
       await i.editReply(report.join("\n"));
     }catch{await i.editReply("Could not confirm Islander status. Check /islander status.").catch(()=>{});}

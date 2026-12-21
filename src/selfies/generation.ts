@@ -24,6 +24,7 @@ export interface SelfieRequest extends Subject {
   perspective?:keyof typeof perspectives;
   details?:string;
   direction?:string;
+  galleryChannel?:string;
 }
 
 type Profile={appearance:string;features:string};
@@ -106,10 +107,12 @@ export class ReservationDenied extends Error {}
 // A pending public post holds a slot across midnight until Discord confirms its outcome.
 export async function kinSlot(db:Database,bot:string,kind:"social"|"solo",hash?:string){
   const {rows:[state]}=await db.query(`WITH held AS (
-    SELECT bot_id,kin_photo FROM selfie_private.requests WHERE kin_photo IS NOT NULL AND
+    SELECT bot_id,kin_photo,delivery_pending FROM selfie_private.requests WHERE kin_photo IS NOT NULL AND
     (delivery_pending OR (delivered_at AT TIME ZONE 'America/Chicago')::date =
       (statement_timestamp() AT TIME ZONE 'America/Chicago')::date))
-    SELECT NOT EXISTS(SELECT FROM held WHERE bot_id=$1 AND kin_photo=$2) AND
+    SELECT NOT EXISTS(SELECT FROM held WHERE bot_id=$1 AND kin_photo=$2 AND delivery_pending) AND
+      (SELECT count(*) FROM held WHERE bot_id=$1 AND kin_photo=$2) <
+        CASE WHEN EXISTS(SELECT FROM selfie_private.eliminated_islanders WHERE bot_id=$1) THEN 2 ELSE 1 END AND
       NOT EXISTS(SELECT FROM selfie_private.requests WHERE bot_id=$1 AND scene_hash=$3
         AND delivered_at>now()-interval '7 days') AND
       (SELECT coalesce(sum(reserved_cents),0) FROM selfie_private.requests)+reserve_cents<=lifetime_cents AS available
@@ -151,12 +154,13 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
       const name=selfieRoster.get(bot)?.name??"your profile";
       const {rows:[state]}=await db.query(`
       SELECT EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND member_name IS NOT NULL
-        AND opted_in_at IS NOT NULL AND (NOT $3 OR social_consent_at IS NOT NULL)) AS consent,
+        AND opted_in_at IS NOT NULL AND (NOT $3 OR social_consent_at IS NOT NULL)
+        AND ($4::text IS NULL OR gallery_consent_channel=$4)) AS consent,
         EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND revision=$2
         AND generation_revision=revision) AS approved,
         ARRAY(SELECT slot FROM selfie_private.refs WHERE bot_id=$1 AND retired_at IS NULL) AS active,
         EXISTS(SELECT FROM selfie_private.requests WHERE $1 IN (bot_id,companion_id,companion2_id,companion3_id) AND status='pending') AS pending`,
-      [bot,revision,req.kind==="social"]);
+      [bot,revision,req.kind==="social",req.galleryChannel??null]);
       const labels={face:"Face",body:"Body",angle:"Secondary Angle"};
       if(member && !state.consent) throw new ReservationDenied("Use /selfie-profile to opt in, then ask an administrator to upload and approve your photos.");
       sets.push(state.active);
@@ -195,8 +199,9 @@ async function approved(db:Database,req:Subject,request:SelfieRequest) {
   if(!selfieRoster.has(req.bot) && req.bot!==requester)
     check((await communityMembers(db,requester,admin,req.bot)).length===1);
   const {rows}=await db.query<{appearance:string;features:string}>(`SELECT appearance,features FROM selfie_private.identities, selfie_private.control
-    WHERE singleton AND NOT paused AND ($3 OR community_enabled) AND (member_name IS NULL OR (opted_in_at IS NOT NULL AND (NOT $4 OR social_consent_at IS NOT NULL))) AND bot_id=$1 AND revision=$2 AND generation_revision=revision`,
-  [req.bot,req.revision,admin,request.kind==="social"]);
+    WHERE singleton AND NOT paused AND ($3 OR community_enabled) AND (member_name IS NULL OR (opted_in_at IS NOT NULL AND (NOT $4 OR social_consent_at IS NOT NULL)
+      AND ($5::text IS NULL OR gallery_consent_channel=$5))) AND bot_id=$1 AND revision=$2 AND generation_revision=revision`,
+  [req.bot,req.revision,admin,request.kind==="social",request.galleryChannel??null]);
   check(rows.length===1);
   return rows[0];
 }

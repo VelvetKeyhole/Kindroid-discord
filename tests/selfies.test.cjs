@@ -198,6 +198,8 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await db.exec("CREATE UNIQUE INDEX selfie_member_day ON selfie_private.requests(allowance_user)");
   await db.exec(await readFile("migrations/selfie-credits.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-initiated.sql","utf8"));
+  await db.exec(await readFile("migrations/selfie-islanders.sql","utf8"));
+  await db.exec(await readFile("migrations/selfie-gallery.sql","utf8"));
   const key=randomBytes(32),actor="333333333333333333",bot="111111111111111111",other="222222222222222222";
   const admin=(id=actor,secret=key)=>new ReferenceAdmin(db,secret,id,new Set([actor]),new Set([bot,other]));
   const tile=background=>sharp({create:{width:160,height:160,channels:3,background}})
@@ -473,6 +475,22 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await finishDelivery(db,solo.requestId,true);
     assert.equal(await kinSlot(db,vincent,"solo"),false);
     assert.ok(await kinSlot(db,carl,"solo"));
+    await require("../dist/selfies/gallery").setEliminated(db,vincent,actor,true);
+    const galleryChannel="1584359284563775530";
+    const secondSocial={...social,details:"Sharing tiramisu",galleryChannel,requestId:"888888888888888898"};
+    await assert.rejects(reserve(db,secondSocial),/opt in/);
+    await memberProfile(db,user,"Changed","gallery",galleryChannel);
+    for(const extra of [secondSocial,{...solo,details:"Sipping espresso",requestId:"888888888888888899"}]){
+      assert.ok(await kinSlot(db,vincent,extra.kind));
+      await generateSelfie(db,key,vincent,extra);
+      await finishDelivery(db,extra.requestId,true);
+      assert.equal(await kinSlot(db,vincent,extra.kind),false);
+    }
+    await db.close();
+    db=new PGlite(folder);
+    assert.equal(await kinSlot(db,vincent,"solo"),false);
+    assert.equal(await kinSlot(db,vincent,"social"),false);
+    assert.equal((await db.query("SELECT bot_id FROM selfie_private.eliminated_islanders")).rows[0].bot_id,vincent);
     await db.exec("UPDATE selfie_private.control SET lifetime_cents=(SELECT sum(reserved_cents) FROM selfie_private.requests)");
     assert.equal(await kinSlot(db,carl,"solo"),false);
     await db.exec("UPDATE selfie_private.control SET lifetime_cents=4500");

@@ -7,7 +7,7 @@ import {conversationSetting} from "../proactive";
 import {sensitiveContext} from "../autonomy";
 import {selfieRoster} from "./roster";
 import {generateSelfie,kinSlot,ReservationDenied} from "./generation";
-import {galleryAccess,galleryId,soloDestination} from "./gallery";
+import {galleryAccess,galleryId,photoDestination} from "./gallery";
 import {finishDelivery} from "./members";
 
 type Account={client:Client;config:BotConfig};
@@ -78,8 +78,7 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
     log("evaluated");
     if(!client.isReady() || !process.env.OPENAI_API_KEY) return log("client_or_key_unavailable");
     const bot=client.user.id;
-    const kin=selfieRoster.get(bot)!;
-    const destination=exchange?kin.channel:await soloDestination(pool,bot);
+    const destination=await photoDestination(pool,bot);
     if(!destination)return log("gallery_unconfigured");
     const beyond=destination===galleryId();
     const channel=client.channels.cache.get(destination);
@@ -96,9 +95,10 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
       if(!await kinSlot(pool,bot,kind)) return log("budget_limit_or_control");
       if(!(await pool.query("SELECT singleton FROM proactive_control WHERE singleton AND NOT paused")).rowCount) return log("proactive_pause");
       const {rows}=await pool.query(`SELECT bot_id,revision FROM selfie_private.identities i
-        WHERE (bot_id=$1 OR (bot_id=$2 AND member_name IS NOT NULL AND opted_in_at IS NOT NULL AND social_consent_at IS NOT NULL))
+        WHERE (bot_id=$1 OR (bot_id=$2 AND member_name IS NOT NULL AND opted_in_at IS NOT NULL AND social_consent_at IS NOT NULL
+          AND ($3::text IS NULL OR gallery_consent_channel=$3)))
         AND generation_revision=revision AND (SELECT count(*) FROM selfie_private.refs r
-          WHERE r.bot_id=i.bot_id AND retired_at IS NULL AND slot IN ('face','body'))=2`,[bot,partner??null]);
+          WHERE r.bot_id=i.bot_id AND retired_at IS NULL AND slot IN ('face','body'))=2`,[bot,partner??null,beyond?destination:null]);
       if(!rows.some(r=>r.bot_id===bot))return log("kin_references");
       if(rows.length!==(partner?2:1))return log("member_consent_or_references");
       stage="decision";
@@ -107,7 +107,7 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
       if(!decision)return;
       const {scene,caption}=decision;
       log("accepted");
-      const stillRouted=async()=>permitted() && (!!exchange || await soloDestination(pool,bot)===destination);
+      const stillRouted=async()=>permitted() && await photoDestination(pool,bot)===destination;
       if(!await stillRouted())return log("route_changed");
       stage="generation";
       const requestId=exchange?.message.id??String(Date.now())+randomInt(100000,1000000);
@@ -116,11 +116,13 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
       try {
         file=await generateSelfie({query:db.query.bind(db)},key,bot,{
           bot,kind,requestId,admin:false,requester:partner||bot,details:scene,direction:decision.direction,
+          galleryChannel:beyond && partner?destination:undefined,
           revision:rows.find(r=>r.bot_id===bot).revision,
           companions:partner?[{bot:partner,revision:rows.find(r=>r.bot_id===partner).revision}]:[]
         });
       } finally { db.release(); }
       if(!await stillRouted().catch(()=>false)){ await finishDelivery(pool,requestId,false); return log("route_changed"); }
+      if(!file?.attachment?.length){await finishDelivery(pool,requestId,false);return log("missing_image");}
       stage="delivery";
       let posted;
       try {
