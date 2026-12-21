@@ -18,6 +18,7 @@ import { supplementConversation } from "./memoryContext";
 import { MemoryExtractionWorker } from "./memoryExtraction";
 import { createMemoryDiagnostic, logMemoryDiagnostic } from "./memoryDiagnostics";
 import type { Reactions } from "./autonomy";
+import { attachSelfieHandler } from "./selfies/discord";
 import { galleryId } from "./selfies/gallery";
 import { offerSocial } from "./selfies/initiated";
 import { isProactivePost } from "./proactivePayload";
@@ -183,6 +184,7 @@ async function createDiscordClientForBot(
     partials: [Partials.Channel, Partials.Message],
   });
 
+  attachSelfieHandler(client);
   // Set up event handlers
   client.once("ready", () => {
     console.log(`Bot [${botConfig.id}] logged in as ${client.user?.tag}`);

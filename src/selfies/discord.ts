@@ -75,7 +75,7 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
     return;
   }
   await i.deferReply({flags:MessageFlags.Ephemeral});
-  if(manual)console.info("[selfie] acknowledged",bot,i.channelId);
+  if(manual)console.info("[selfie] acknowledged",bot,i.channelId,Date.now()-i.createdTimestamp);
   if(i.commandName==="selfie-grant"){
     const target=i.options.getUser("member",true);
     const amount=i.options.getInteger("amount")??1;
@@ -207,6 +207,59 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
   }
 }
 
+type Runtime={pool:Pool;key:Buffer;admins:ReadonlySet<string>};
+const runtimes=new WeakMap<Client,Runtime>();
+
+// Persisted Discord commands can arrive while other bots or the database are starting.
+export function attachSelfieHandler(client:Client,getRuntime=()=>runtimes.get(client)){
+  client.rest.on("rateLimited",info=>{
+    if(info.route.startsWith("/interactions/"))console.warn("[selfie] callback rate limited",client.user?.id,info.retryAfter);
+  });
+  client.on("interactionCreate",async i=>{
+    if(!i.isChatInputCommand() && !i.isAutocomplete())return;
+    if(!["selfie","selfie-profile","selfie-cost","selfie-grant"].includes(i.commandName))return;
+    const bot=client.user?.id;
+    if(!bot || i.applicationId!==bot || i.guildId!==server)return;
+    const kin=selfieRoster.get(bot);
+    if(!kin)return;
+    const age=()=>Date.now()-i.createdTimestamp;
+    const runtime=getRuntime();
+    const auto=i.isAutocomplete();
+    console.info("[selfie] received",bot,i.channelId,auto?"autocomplete":i.commandName,age());
+    try{
+      if(i.isAutocomplete()){
+        const admin=!!runtime?.admins.has(i.user.id) && !!i.memberPermissions?.has("Administrator");
+        if(!runtime || !manualChannel(kin.channel,i.channelId,admin) || i.user.bot || !i.appPermissions?.has("ViewChannel"))
+          return await i.respond([]);
+        const field=i.options.getFocused(true);
+        if(field.name==="visibility")return await i.respond(admin?[{name:"Private",value:"private"},{name:"Public",value:"public"}]:[]);
+        if(!selections.includes(field.name))return await i.respond([]);
+        const selected=selections.filter(n=>n!==field.name).map(n=>i.options.getString(n)??"");
+        // Never let a waiting pool connection consume Discord's entire callback window.
+        const rows=await Promise.race([communityMembers(runtime.pool,i.user.id,admin).catch(()=>[]),
+          new Promise<never[]>(resolve=>setTimeout(()=>resolve([]),Math.max(0,1200-age())).unref())]);
+        const members=rows.map(m=>({...m,member_name:i.guild?.members.cache.get(m.bot_id)?.displayName??m.member_name}));
+        return await i.respond(choices(bot,String(field.value),members,selected));
+      }
+      if(!runtime){
+        await i.reply({flags:MessageFlags.Ephemeral,content:"Photo service is not ready. No image requested. Please try again later."});
+        return;
+      }
+      await handleSelfie(i,runtime.pool,runtime.key,runtime.admins);
+    }catch(error){
+      const code=(error as {code?:unknown})?.code;
+      console.warn("[selfie] interaction failed",bot,i.channelId,typeof code==="number"?code:"unknown",age());
+      if(code===10062 || code===40060)return;
+      if(i.isAutocomplete()){
+        if(!i.responded && age()<2500)await i.respond([]).catch(()=>{});
+        return;
+      }
+      if(i.deferred && !i.replied)await i.editReply({content:"Could not confirm the photo request. Check /selfie-cost before retrying."}).catch(()=>{});
+      else if(!i.replied && age()<2500)await i.reply({content:"Could not acknowledge the command. No image requested.",flags:MessageFlags.Ephemeral}).catch(()=>{});
+    }
+  });
+}
+
 // Registration does not authorize a paid call. Fail closed independently of chat.
 export async function startSelfiePilot(clients:Client[],accounts:{client:Client;config:BotConfig}[]) {
   const path=process.env.SELFIE_REFERENCE_KEY_FILE;
@@ -228,14 +281,15 @@ export async function startSelfiePilot(clients:Client[],accounts:{client:Client;
   startPhotos(accounts,pool,key);
   void registerGallery(clients,pool,admins).catch(()=>console.warn("[gallery] registration failed"));
   for(const client of clients){
-    const register=()=>void registerKin(client,pool,key,admins).catch(()=>
+    runtimes.set(client,{pool,key,admins});
+    const register=()=>void registerKin(client).catch(()=>
       console.warn("[selfie] registration unavailable",client.user?.id));
     if(client.isReady()) register();
     else client.once(Events.ClientReady,register);
   }
 }
 
-async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet<string>){
+async function registerKin(client:Client){
     const bot=client.user?.id;
     if(!bot) return;
     const kin=selfieRoster.get(bot);
@@ -244,37 +298,14 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
     // Guild commands must stay responsive when elimination removes home-channel access.
     const channel=guild.channels.cache.get(kin.channel);
     console.info("[selfie] public permissions",bot,posting.every(p=>channel?.permissionsFor(client.user!)?.has(p)));
-    client.on("interactionCreate",i=>{
-      if(i.applicationId!==bot || i.guildId!==server)return;
-      if(i.isAutocomplete() && i.commandName==="selfie"){
-        const admin=admins.has(i.user.id) && !!i.memberPermissions?.has("Administrator");
-        const field=i.options.getFocused(true);
-        if(i.guildId!==server || !manualChannel(kin.channel,i.channelId,admin) || i.user.bot || !i.appPermissions?.has("ViewChannel")){
-          void i.respond([]).catch(()=>{});
-        } else if(field.name==="visibility"){
-          void i.respond(admin?[{name:"Private",value:"private"},{name:"Public",value:"public"}]:[]).catch(()=>{});
-        } else if(selections.includes(field.name)){
-          const selected=selections.filter(n=>n!==field.name).map(n=>i.options.getString(n)??"");
-          void communityMembers(pool,i.user.id,admin).catch(()=>[]).then(rows=>{
-            const members=rows.map(m=>({...m,member_name:guild.members.cache.get(m.bot_id)?.displayName??m.member_name}));
-            return i.respond(choices(bot,String(field.value),members,selected));
-          }).catch(()=>{});
-        }
-      }
-      if(i.isChatInputCommand() && ["selfie","selfie-profile","selfie-cost","selfie-grant"].includes(i.commandName))
-        void handleSelfie(i,pool,key,admins).catch(async error=>{
-          const code=typeof error?.code==="number"?error.code:"unknown";
-          console.warn("[selfie] interaction failed",bot,i.channelId,code);
-          const content="Could not confirm the photo request. Check /selfie-cost before retrying.";
-          if(i.deferred && !i.replied)await i.editReply({content}).catch(()=>{});
-          else if(!i.replied)await i.reply({content,flags:MessageFlags.Ephemeral}).catch(()=>{});
-        });
-    });
     const definition=selfieCommand(bot).toJSON();
-    const existing=(await guild.commands.fetch()).find(c=>c.name==="selfie" && c.type===1);
-    const command=existing ? await guild.commands.edit(existing.id,definition)
-      : await guild.commands.create(definition);
-    const verified=await guild.commands.fetch(command.id,{force:true});
+    const commands=await guild.commands.fetch();
+    const ensure=async(data:typeof definition)=>{
+      const existing=commands.find(c=>c.name===data.name && c.type===1);
+      if(!existing)return guild.commands.create(data);
+      return existing.equals({...data,default_member_permissions:data.default_member_permissions??null,id:existing.id,application_id:bot,version:existing.version,type:1},true)?existing:guild.commands.edit(existing.id,data);
+    };
+    const verified=await ensure(definition);
     check(verified.applicationId===bot && verified.defaultMemberPermissions===null);
     check(verified.options.length===6 && verified.options.every(o=>o.type===3 && !o.required));
     const visibility=verified.options.find(o=>o.name==="visibility");
@@ -289,18 +320,18 @@ async function registerKin(client:Client,pool:Pool,key:Buffer,admins:ReadonlySet
     check(option && "choices" in option && option.choices?.map(c=>c.value).join()===Object.keys(perspectives).join());
     console.info("[selfie] command verified",bot,kin.channel,"search");
     try {
-      const issued=await guild.commands.create(grantCommand.toJSON());
+      const issued=await ensure(grantCommand.toJSON());
       check(issued.applicationId===bot && issued.defaultMemberPermissions?.bitfield===0n &&
         issued.options[0]?.type===6 && issued.options[1]?.type===4);
       console.info("[selfie] grant registered",bot);
     } catch { console.warn("[selfie] grant unavailable",bot); }
     try {
-      const profile=await guild.commands.create(profileCommand.toJSON());
+      const profile=await ensure(profileCommand.toJSON());
       check(profile.applicationId===bot && profile.defaultMemberPermissions===null);
       console.info("[selfie] profile registered",bot);
     } catch { console.warn("[selfie] profile unavailable",bot); }
     try {
-      const cost=await guild.commands.create(costCommand.toJSON());
+      const cost=await ensure(costCommand.toJSON());
       check(cost.applicationId===bot && cost.defaultMemberPermissions?.bitfield===0n);
       console.info("[selfie] admin cost command registered",bot);
     } catch { console.warn("[selfie] cost command unavailable",bot); }

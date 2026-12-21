@@ -8,6 +8,44 @@ const {Proactive}=require("../dist/proactive");
 const {directPartner}=require("../dist/selfies/initiated");
 const villa="1575498734324818000",gallery="111111111111111111",guild="1543388507756691548";
 
+test("Niko responds during startup and defers before any database or generation work",async t=>{
+  const {EventEmitter}=require("node:events");
+  const {attachSelfieHandler}=require("../dist/selfies/discord");
+  const env={...process.env};
+  t.after(()=>{process.env=env;});
+  process.env.BEYOND_THE_VILLA_CHANNEL_ID=gallery;
+  const id="1554503966916739112";
+  const client=Object.assign(new EventEmitter(),{user:{id},rest:new EventEmitter()});
+  let runtime;
+  attachSelfieHandler(client,()=>runtime);
+  const handler=client.listeners("interactionCreate")[0];
+  const steps=[];
+  const i={commandName:"selfie",isAutocomplete:()=>false,isChatInputCommand:()=>true,
+    applicationId:id,client,guildId:guild,channelId:gallery,createdTimestamp:Date.now(),
+    user:{id:"owner"},memberPermissions:{has:()=>true},appPermissions:{has:p=>p==="ViewChannel"},
+    reply:async p=>steps.push(p.content),options:{getString:()=>null},
+    deferReply:async p=>{assert.equal(p.flags,64);steps.push("deferred");},
+    editReply:async p=>steps.push(p.files?"delivered":p.content)};
+  await handler(i);
+  assert.match(steps.pop(),/not ready/);
+  runtime={admins:new Set(["owner"]),key:Buffer.alloc(32),pool:{
+    connect:async()=>{steps.push("db");return {query:async()=>({rows:[{revision:3}]}),release(){}};},
+    query:()=>new Promise(()=>{})}};
+  t.mock.method(require("../dist/selfies/generation"),"generateSelfie",async()=>{steps.push("generated");return {attachment:Buffer.from("fixture")};});
+  await handler({...i,deferReply:async()=>{throw Object.assign(Error(),{code:10062});}});
+  assert.deepEqual(steps,[]);
+  await handler(i);
+  assert.deepEqual(steps,["deferred","db","generated","delivered"]);
+  let results;
+  const keepAlive=setTimeout(()=>{},2500);
+  try{
+    await handler({...i,isAutocomplete:()=>true,isChatInputCommand:()=>false,
+      options:{getFocused:()=>({name:"with",value:"Vincent"}),getString:()=>null},
+      respond:async list=>{results=list;}});
+  }finally{clearTimeout(keepAlive);}
+  assert.ok(results.some(c=>c.value===bot));
+});
+
 test("admin gallery requests defer before lookup and handle private, public and failed delivery",async t=>{
   const {handleSelfie}=require("../dist/selfies/discord");
   const gen=require("../dist/selfies/generation");
