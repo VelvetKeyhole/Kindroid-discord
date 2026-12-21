@@ -19,6 +19,7 @@ import { MemoryExtractionWorker } from "./memoryExtraction";
 import { createMemoryDiagnostic, logMemoryDiagnostic } from "./memoryDiagnostics";
 import type { Reactions } from "./autonomy";
 import { attachSelfieHandler } from "./selfies/discord";
+import { observeDiscord, startupBatch, traffic } from "./discordTraffic";
 import { galleryId } from "./selfies/gallery";
 import { offerSocial } from "./selfies/initiated";
 import { isProactivePost } from "./proactivePayload";
@@ -174,6 +175,10 @@ async function createDiscordClientForBot(
   reactions?: Reactions
 ): Promise<Client> {
   const client = new Client({
+    rest: {
+      makeRequest: traffic.transport(botConfig.id),
+      rejectOnRateLimit: info=>info.route.startsWith("/interactions/") && info.retryAfter>=3000,
+    },
     intents: [
       GatewayIntentBits.Guilds,
       GatewayIntentBits.GuildVoiceStates,
@@ -184,6 +189,7 @@ async function createDiscordClientForBot(
     partials: [Partials.Channel, Partials.Message],
   });
 
+  observeDiscord(client,botConfig.id);
   attachSelfieHandler(client);
   // Set up event handlers
   client.once("ready", () => {
@@ -353,7 +359,7 @@ async function createDiscordClientForBot(
 
   // Handle errors
   client.on("error", (error: Error) => {
-    console.error(`[Bot ${botConfig.id}] WebSocket error:`, error);
+    console.error(`[Bot ${botConfig.id}] WebSocket error`);
   });
 
   // Login
@@ -361,7 +367,8 @@ async function createDiscordClientForBot(
     await client.login(botConfig.discordBotToken);
     activeBots.set(botConfig.id, client);
   } catch (error) {
-    console.error(`Failed to login bot ${botConfig.id}:`, error);
+    console.error(`Failed to login bot ${botConfig.id}`);
+    await client.destroy().catch(()=>{});
     throw error;
   }
 
@@ -445,14 +452,15 @@ async function initializeAllBots(botConfigs: BotConfig[], memory?: MemoryRuntime
   console.log(`Initializing ${botConfigs.length} bots...`);
   if (memory && !memory.extractor) memory.extractor = new MemoryExtractionWorker(memory.config, memory.store);
 
-  const initPromises = botConfigs.map((config) =>
-    createDiscordClientForBot(config, memory, reactions).catch((error) => {
-      console.error(`Failed to initialize bot ${config.id}:`, error);
-      return null;
-    })
-  );
-
-  const results = await Promise.all(initPromises);
+  const results = await startupBatch(botConfigs, async config=>{
+    if(activeBots.has(config.id))return activeBots.get(config.id)!;
+    const current=pendingLogins.get(config.id);
+    if(current)return current;
+    const attempt=createDiscordClientForBot(config,memory,reactions)
+      .catch(()=>null).finally(()=>pendingLogins.delete(config.id));
+    pendingLogins.set(config.id,attempt);
+    return attempt;
+  });
   const successfulBots = results.filter(
     (client): client is Client => client !== null
   );
@@ -495,4 +503,5 @@ export function connectedBots(configs: BotConfig[]) {
   });
 }
 
+const pendingLogins=new Map<string,Promise<Client|null>>();
 export { initializeAllBots, shutdownAllBots };

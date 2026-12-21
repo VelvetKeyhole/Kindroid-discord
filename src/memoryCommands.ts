@@ -1,3 +1,4 @@
+import {ensureCommand} from "./discordTraffic";
 import { ChatInputCommandInteraction, Client, MessageFlags, SlashCommandBuilder, ChannelType } from "discord.js";
 import { MemoryConfig, resolveMemoryScope, resolvedContext } from "./memoryConfig";
 import { MemoryExtractionWorker } from "./memoryExtraction";
@@ -79,11 +80,7 @@ export async function registerMemoryCommands(client: Client, kinId: string, conf
   for (const guildId of guildIds) {
     try {
       const guild = await client.guilds.fetch(guildId);
-      const existing = (await guild.commands.fetch()).find(command => command.name === "memory");
-      const definition = memoryCommandDefinition().toJSON();
-      // Only create/update our command; preserve unrelated application commands.
-      if (existing) await guild.commands.edit(existing.id, definition);
-      else await guild.commands.create(definition);
+      await ensureCommand(guild,memoryCommandDefinition().toJSON());
     } catch {
       console.warn(`Memory slash command registration failed for kin ${kinId}, guild ${guildId}.`);
     }

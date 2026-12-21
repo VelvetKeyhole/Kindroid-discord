@@ -1,5 +1,6 @@
 import {ChannelType,Client,MessageFlags,OverwriteType,PermissionFlagsBits as P,SlashCommandBuilder} from "discord.js";
 import type {Database} from "../database";
+import {ensureCommand} from "../discordTraffic";
 import {groups} from "../autonomy";
 import {selfieRoster} from "./roster";
 
@@ -65,7 +66,7 @@ export async function registerGallery(clients:Client[],db:Database,admins:Readon
     .setDescription(action==="restore"?"Return autonomous photos to the original channel":"Route autonomous photos exclusively to Beyond the Villa")
     .addStringOption(o=>o.setName("kin").setDescription("Islander").setRequired(true).addChoices(...choices)));
   const server=await client.guilds.fetch(guild);
-  const registered=await server.commands.create(cmd.toJSON());
+  const registered=await ensureCommand(server,cmd.toJSON());
   if(registered.applicationId!==galleryAdmin || registered.defaultMemberPermissions?.bitfield!==0n)return;
   client.on("interactionCreate",async i=>{
     if(!i.isChatInputCommand() || i.commandId!==registered.id)return;

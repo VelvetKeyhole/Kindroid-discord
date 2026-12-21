@@ -1,4 +1,5 @@
 import {createHash,randomUUID} from "node:crypto";
+import {ensureCommand} from "./discordTraffic";
 import {sendProactivePart,splitProactive} from "./proactivePayload";
 import {VoiceChannel,escapeMarkdown,ChannelType,ChatInputCommandInteraction,Client,MessageFlags,SlashCommandBuilder} from "discord.js";
 import {AudioPlayerStatus,VoiceConnectionStatus as State,createAudioPlayer,createAudioResource,
@@ -265,7 +266,7 @@ export async function startVoice(bots:{client:Client;config:BotConfig}[]) {
     const voice=ids?.[pilot];
     try {
       const guild=await bot.client.guilds.fetch(guildId);
-      const registered=await guild.commands.create(command.toJSON());
+      const registered=await ensureCommand(guild,command.toJSON());
       if(registered.applicationId!==pilot || registered.defaultMemberPermissions?.bitfield!==0n) throw Error("Voice registration mismatch");
       if(!["join","leave","ask","status","listen","stop"].every(name=>registered.options.some(o=>o.name===name)))
         throw Error("Voice command registration incomplete");

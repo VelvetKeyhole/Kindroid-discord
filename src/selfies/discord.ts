@@ -1,5 +1,6 @@
 import {ActionRowBuilder,ButtonBuilder,ButtonStyle,ComponentType,ChatInputCommandInteraction, Client, Events, MessageFlags, SlashCommandBuilder} from "discord.js";
 import {readFile} from "node:fs/promises";
+import {ensureCommand} from "../discordTraffic";
 import {createHmac} from "node:crypto";
 import {createDatabase} from "../database";
 import {check} from "./registry";
@@ -299,12 +300,7 @@ async function registerKin(client:Client){
     const channel=guild.channels.cache.get(kin.channel);
     console.info("[selfie] public permissions",bot,posting.every(p=>channel?.permissionsFor(client.user!)?.has(p)));
     const definition=selfieCommand(bot).toJSON();
-    const commands=await guild.commands.fetch();
-    const ensure=async(data:typeof definition)=>{
-      const existing=commands.find(c=>c.name===data.name && c.type===1);
-      if(!existing)return guild.commands.create(data);
-      return existing.equals({...data,default_member_permissions:data.default_member_permissions??null,id:existing.id,application_id:bot,version:existing.version,type:1},true)?existing:guild.commands.edit(existing.id,data);
-    };
+    const ensure=(data:typeof definition)=>ensureCommand(guild,data);
     const verified=await ensure(definition);
     check(verified.applicationId===bot && verified.defaultMemberPermissions===null);
     check(verified.options.length===6 && verified.options.every(o=>o.type===3 && !o.required));
