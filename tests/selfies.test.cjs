@@ -473,7 +473,8 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await generateSelfie(db,key,vincent,solo);
     assert.ok(await kinSlot(db,carl,"solo"));
     await finishDelivery(db,solo.requestId,true);
-    assert.equal(await kinSlot(db,vincent,"solo"),false);
+    assert.ok(await kinSlot(db,vincent,"solo"));
+    assert.ok(await kinSlot(db,vincent,"social"));
     assert.ok(await kinSlot(db,carl,"solo"));
     await require("../dist/selfies/gallery").setEliminated(db,vincent,actor,true);
     const galleryChannel="1584359284563775530";
@@ -508,5 +509,27 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
       output_tokens_details:{image_tokens:824,text_tokens:0}}).micros,57220);
   } finally {
     if(old===undefined)delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY=old;
+  }
+});
+
+test("all registered Kins have two independent daily slots per automatic photo type",async t=>{
+  const db=new PGlite();
+  t.after(()=>db.close());
+  const {kinSlot}=require("../dist/selfies/generation");
+  const {selfieRoster}=require("../dist/selfies/roster");
+  assert.equal(selfieRoster.size,18);
+  await db.exec(`CREATE SCHEMA selfie_private;
+    CREATE TABLE selfie_private.control AS SELECT true singleton,true community_enabled,
+      false paused,25 reserve_cents,4500 lifetime_cents;
+    CREATE TABLE selfie_private.requests(bot_id text,kin_photo text,delivery_pending boolean DEFAULT false,
+      delivered_at timestamptz DEFAULT now(),scene_hash text,reserved_cents int DEFAULT 25);`);
+  for(const bot of selfieRoster.keys()){
+    for(const kind of ["solo","social"]){
+      for(let count=0;count<2;count++){
+        assert.ok(await kinSlot(db,bot,kind));
+        await db.query("INSERT INTO selfie_private.requests(bot_id,kin_photo) VALUES ($1,$2)",[bot,kind]);
+      }
+      assert.equal(await kinSlot(db,bot,kind),false);
+    }
   }
 });
