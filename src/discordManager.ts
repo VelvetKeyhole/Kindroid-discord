@@ -253,6 +253,8 @@ async function createDiscordClientForBot(
 
       // Ignore if the bot is not mentioned or referenced
       if (!isMentioned && !containsBotName) {
+        if (!message.author.bot && message.mentions.repliedUser?.id===botUser.id)
+          offerSocial(message);
         reactions?.trace(message, "reference_path");
         reactions?.offer(message);
         return;
@@ -319,7 +321,7 @@ async function createDiscordClientForBot(
             replyTimestamp = sent.createdAt.toISOString();
           }
         }
-        if(isMentioned && replyIds.length && !message.author.bot) offerSocial(message,aiResult.reply);
+        if(replyIds.length && !message.author.bot) offerSocial(message,aiResult.reply);
         // Scheduling is synchronous and does not wait for extraction or any database writes.
         if (scope && replyIds.length && client.user) memory?.extractor?.schedule(scope, [
           { authorId: message.author.id, authorName: message.author.globalName || message.author.username,

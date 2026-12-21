@@ -111,7 +111,9 @@ export async function kinSlot(db:Database,bot:string,kind:"social"|"solo",hash?:
     (delivery_pending OR (delivered_at AT TIME ZONE 'America/Chicago')::date =
       (statement_timestamp() AT TIME ZONE 'America/Chicago')::date))
     SELECT NOT EXISTS(SELECT FROM held WHERE bot_id=$1 AND kin_photo=$2 AND delivery_pending) AND
-      (SELECT count(*) FROM held WHERE bot_id=$1 AND kin_photo=$2) < 2 AND
+      (SELECT count(*) FROM held WHERE bot_id=$1 AND kin_photo=$2) <
+        CASE WHEN EXISTS(SELECT FROM selfie_private.eliminated_islanders WHERE bot_id=$1)
+          THEN CASE WHEN $2='solo' THEN 3 ELSE 0 END ELSE 2 END AND
       NOT EXISTS(SELECT FROM selfie_private.requests WHERE bot_id=$1 AND scene_hash=$3
         AND delivered_at>now()-interval '7 days') AND
       (SELECT coalesce(sum(reserved_cents),0) FROM selfie_private.requests)+reserve_cents<=lifetime_cents AS available

@@ -25,6 +25,8 @@ test("direct human only, shared-character decision or abstention",async()=>{
     assert.equal(photo.scene,"Baking");
     assert.equal(photo.caption,caption==="No witnesses."?caption:undefined);
   }
+  const fenced=await decide(config,bot,{message,reply},async()=>({type:"success",reply:'```json\n{"scene":"laughing over coffee"}\n```'}));
+  assert.equal(fenced.scene,"laughing over coffee");
   const diagnostics=[];
   for(const value of ["SKIP","plain dialogue","{}"])
     assert.equal(await decide(config,bot,undefined,async(_,context)=>{
@@ -90,9 +92,23 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   assert.deepEqual(posts[2],[gallery,[a,"solo",a],"Found my muse."]);
   await offerSocial({client:accounts[0].client,id:"124",author:{id:"human"},guildId,channelId,type:0,
     content:"Let's paint",createdTimestamp:Date.now(),mentions:{roles:new Set(),users:new Set([a])}},"Sure");
-  assert.deepEqual(posts[3],[gallery,[a,"social","human"],"You owe me a clean apron."]);
+  assert.equal(posts.length,3);
+  assert.equal(offers.length,4);
   delete process.env.BEYOND_THE_VILLA_CHANNEL_ID;
   await offerSolo(accounts[0].client,"painting");
-  assert.equal(offers.length,5);
-  assert.equal(posts.length,4);
+  assert.equal(offers.length,4);
+  assert.equal(posts.length,3);
+  eliminated=false;
+  const ordinary={client:accounts[1].client,id:"125",author:{id:"human"},guildId,channelId,type:0,
+    content:"Carl, that made me laugh",createdTimestamp:Date.now(),mentions:{roles:new Set(),users:new Set()}};
+  await offerSocial(ordinary,"Right?");
+  assert.equal(offers.at(-1),b);
+  assert.equal(posts.length,3);
+  const reply={...ordinary,type:19,content:"Haha, same!",reference:{channelId,messageId:"prior"},
+    mentions:{...ordinary.mentions,repliedUser:{id:b}},
+    channel:{messages:{cache:new Map([["prior",{author:{id:b},content:"painting with you"}]])}}};
+  await offerSocial(reply);
+  assert.deepEqual(offers.slice(4),[b,b]);
+  assert.equal(posts.length,3);
+  assert.equal(directPartner({...ordinary,content:"Carl and Vincent"} ,b,"Hey"),undefined);
 });

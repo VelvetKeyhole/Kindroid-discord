@@ -476,7 +476,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     assert.ok(await kinSlot(db,vincent,"solo"));
     assert.ok(await kinSlot(db,vincent,"social"));
     assert.ok(await kinSlot(db,carl,"solo"));
-    await require("../dist/selfies/gallery").setEliminated(db,vincent,actor,true);
+    const {setEliminated}=require("../dist/selfies/gallery");
     const galleryChannel="1584359284563775530";
     const secondSocial={...social,details:"Sharing tiramisu",galleryChannel,requestId:"888888888888888898"};
     await assert.rejects(reserve(db,secondSocial),/opt in/);
@@ -487,6 +487,12 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
       await finishDelivery(db,extra.requestId,true);
       assert.equal(await kinSlot(db,vincent,extra.kind),false);
     }
+    await setEliminated(db,vincent,actor,true);
+    assert.ok(await kinSlot(db,vincent,"solo"));
+    assert.equal(await kinSlot(db,vincent,"social"),false);
+    const third={...solo,details:"Baking bread",requestId:"888888888888888900"};
+    await generateSelfie(db,key,vincent,third);
+    await finishDelivery(db,third.requestId,true);
     await db.close();
     db=new PGlite(folder);
     assert.equal(await kinSlot(db,vincent,"solo"),false);
@@ -497,8 +503,11 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await db.exec("UPDATE selfie_private.control SET lifetime_cents=4500");
     assert.deepEqual(await allowance(db,user.id),beforeSocial);
     await db.exec("UPDATE selfie_private.requests SET delivered_at=delivered_at-interval '1 day' WHERE kin_photo IS NOT NULL");
-    assert.ok(await kinSlot(db,vincent,"social"));
+    assert.equal(await kinSlot(db,vincent,"social"),false);
+    await assert.rejects(reserve(db,{...social,details:"Fresh scene"}),/unavailable/);
     assert.ok(await kinSlot(db,vincent,"solo"));
+    await setEliminated(db,vincent,actor,false);
+    assert.ok(await kinSlot(db,vincent,"social"));
     await assert.rejects(reserve(db,solo),/unavailable/);
     await memberProfile(db,user,"Changed","unsocial");
     await assert.rejects(reserve(db,{...social,details:"different"}),/opt in/);
@@ -512,13 +521,14 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   }
 });
 
-test("all registered Kins have two independent daily slots per automatic photo type",async t=>{
+test("non-eliminated registered Kins have two independent daily slots per automatic photo type",async t=>{
   const db=new PGlite();
   t.after(()=>db.close());
   const {kinSlot}=require("../dist/selfies/generation");
   const {selfieRoster}=require("../dist/selfies/roster");
   assert.equal(selfieRoster.size,18);
   await db.exec(`CREATE SCHEMA selfie_private;
+    CREATE TABLE selfie_private.eliminated_islanders(bot_id text PRIMARY KEY);
     CREATE TABLE selfie_private.control AS SELECT true singleton,true community_enabled,
       false paused,25 reserve_cents,4500 lifetime_cents;
     CREATE TABLE selfie_private.requests(bot_id text,kin_photo text,delivery_pending boolean DEFAULT false,

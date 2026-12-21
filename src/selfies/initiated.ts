@@ -11,7 +11,7 @@ import {galleryAccess,galleryId,photoDestination} from "./gallery";
 import {finishDelivery} from "./members";
 
 type Account={client:Client;config:BotConfig};
-type Exchange={message:Message;reply:string};
+type Exchange={message:Message;reply:string;previous?:boolean};
 const guild="1543388507756691548";
 const handlers=new WeakMap<Client,(exchange?:Exchange,activity?:string)=>Promise<void>>();
 
@@ -19,19 +19,34 @@ export function offerSolo(client:Client,activity:string){
   return handlers.get(client)?.(undefined,activity);
 }
 
-// Only invoked after the normal text path successfully sent a direct Discord reply.
-export function offerSocial(message:Message,reply:string){
-  return handlers.get(message.client)?.({message,reply});
+// For a reply with pings disabled, use only the referenced Kin's cached message.
+export function offerSocial(message:Message,reply?:string){
+  const handler=handlers.get(message.client);
+  if(!handler)return;
+  if(reply!==undefined)return handler({message,reply});
+  const ref=message.reference;
+  if(message.type!==MessageType.Reply || ref?.channelId!==message.channelId || !ref.messageId)return;
+  const prior=message.channel.messages.cache.get(ref.messageId);
+  if(prior?.author.id===message.client.user?.id && prior?.content)
+    return handler({message,reply:prior.content,previous:true});
 }
 
 export function directPartner(m:Message,bot:string,reply:string){
   if(m.guildId!==guild || m.channelId!==selfieRoster.get(bot)?.channel || m.author.bot ||
     m.system || m.webhookId || m.mentions.everyone || m.mentions.roles.size ||
-    m.mentions.users.size!==1 || !m.mentions.users.has(bot) ||
+    m.mentions.users.size>1 || (m.mentions.users.size===1 && !m.mentions.users.has(bot)) ||
     ![MessageType.Default,MessageType.Reply].includes(m.type) ||
-    (m.reference && m.mentions.repliedUser?.id!==bot) ||
+    (m.reference && (m.reference.channelId!==m.channelId || m.mentions.repliedUser?.id!==bot)) ||
     Date.now()-m.createdTimestamp>180000 || !m.content.trim() || !reply.trim() ||
     /<@|@everyone|@here/.test(reply) || sensitiveContext(m.content+" "+reply)) return;
+  if(!m.mentions.users.size && !m.reference){
+    // Name-triggered text replies must identify one Kin, not just a substring.
+    const words=m.content.toLowerCase().split(/[^\p{L}\p{N}.]+/u);
+    const named=(name:string)=>words.some(w=>w && w.replace(/\./g,"")===name.toLowerCase().replace(/\./g,""));
+    const username=m.client?.user?.username;
+    if(!named(selfieRoster.get(bot)!.name) && !(username && named(username)))return;
+    for(const [id,kin] of selfieRoster)if(id!==bot && named(kin.name))return;
+  }
   return m.author.id;
 }
 
@@ -41,8 +56,9 @@ export async function decide(config:BotConfig,bot:string,exchange?:Exchange,ask=
   const context:ConversationMessage[]=[];
   if(exchange) context.push({username:"Conversation partner",text:exchange.message.content.replace(/<@!?\d+>/g,kin.name)},
     {username:kin.name,text:exchange.reply});
+  if(exchange?.previous)context.reverse();
   const instruction="Discord context: "+setting+(activity?" Your current public activity: "+activity:"")+". Decide privately as yourself whether you genuinely want to post a spontaneous public photograph. "+
-    (exchange?"Only share if the exchange clearly addresses this one speaker and naturally suggests a photo together. If ambiguous or another person is involved, skip. Depict only you and that speaker in a scene related to the exchange. ":
+    (exchange?"Everyday chat, jokes, shared activities or simply hanging out are good reasons to share a photo. No special occasion or request is needed. Choose what feels natural to you, including SKIP. If the partner is ambiguous or another person is involved, skip. Depict only you and that speaker in a scene related to the exchange. ":
       "Choose an interesting moment and activity that express your personality. You alone, with no other people. ")+
     "Use this context as inspiration. Choose any fitting location, even beyond your usual surroundings or occupation. "+
     "Design a distinctive look for the occasion: clothing, colors, fabrics, accessories and hair styling that retain your identity. "+
@@ -56,7 +72,9 @@ export async function decide(config:BotConfig,bot:string,exchange?:Exchange,ask=
   if(result.type!=="success"){report("rate_limited");return;}
   if(result.reply?.trim().toUpperCase()==="SKIP"){report("declined");return;}
   let decision;
-  try { decision=JSON.parse(result.reply); } catch { report("invalid_format");return; }
+  const raw=result.reply?.trim()??"";
+  const fenced=/^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(raw);
+  try { decision=JSON.parse(fenced?.[1]??raw); } catch { report("invalid_format");return; }
   const {scene,caption}=decision??{};
   if(typeof scene==="string" && scene.trim() && scene.length<=800 && !/@|https?:|<#[0-9]/i.test(scene)) {
     const direction=[["Styling",decision.styling],["Environment",decision.environment],["Camera",decision.camera]]
@@ -81,6 +99,7 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
     const destination=await photoDestination(pool,bot);
     if(!destination)return log("gallery_unconfigured");
     const beyond=destination===galleryId();
+    if(beyond && exchange)return log("eliminated_solo_only");
     const channel=client.channels.cache.get(destination);
     if(channel?.type!==ChannelType.GuildText || channel.guildId!==guild) return log("channel_unavailable");
     const partner=exchange && directPartner(exchange.message,bot,exchange.reply);
