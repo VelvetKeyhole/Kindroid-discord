@@ -1,7 +1,7 @@
 import {createHash} from "node:crypto";
 import {accounting,settings,Usage} from "./accounting";
 import {allowance,communityMembers} from "./members";
-import {currentPair} from "./gallery";
+import {currentPair,villaKin} from "./gallery";
 import {selfieRoster} from "./roster";
 import type {Database} from "../database";
 import {check,readReference,slots,transaction} from "./registry";
@@ -116,14 +116,17 @@ export async function kinSlot(db:Database,bot:string,kind:"social"|"solo"|"coupl
     SELECT CASE
       WHEN EXISTS(SELECT FROM held WHERE bot_id=$1 AND kin_photo=$2 AND delivery_pending) THEN 'delivery_pending'
       WHEN (SELECT count(*) FROM held WHERE bot_id=$1 AND kin_photo=$2) >=
-        CASE WHEN EXISTS(SELECT FROM selfie_private.eliminated_islanders WHERE bot_id=$1)
-          THEN CASE WHEN $2='solo' THEN 3 ELSE 0 END ELSE 2 END THEN 'daily_limit'
+        CASE WHEN $2='solo' THEN 3
+          WHEN EXISTS(SELECT FROM selfie_private.eliminated_islanders WHERE bot_id=$1) THEN 0
+          WHEN $2='social' THEN 6
+          WHEN $2='couple' AND $4 THEN 2
+          ELSE 0 END THEN 'daily_limit'
       WHEN EXISTS(SELECT FROM selfie_private.requests WHERE bot_id=$1 AND scene_hash=$3
         AND delivered_at>now()-interval '7 days') THEN 'repeat_scene'
       WHEN (SELECT coalesce(sum(reserved_cents),0) FROM selfie_private.requests)+reserve_cents>lifetime_cents THEN 'budget_limit'
       ELSE 'eligible' END AS reason
     FROM selfie_private.control WHERE singleton AND community_enabled AND NOT paused AND reserve_cents=25`,
-  [bot,kind,hash??null]);
+  [bot,kind,hash??null,villaKin(bot)]);
   if(state?.reason==="eligible")return true;
   report?.(state?.reason??"control_unavailable");
   return false;

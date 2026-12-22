@@ -489,7 +489,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
       assert.ok(await kinSlot(db,vincent,extra.kind));
       await generateSelfie(db,key,vincent,extra);
       await finishDelivery(db,extra.requestId,true);
-      assert.equal(await kinSlot(db,vincent,extra.kind),false);
+      assert.ok(await kinSlot(db,vincent,extra.kind));
     }
     await setEliminated(db,vincent,actor,true);
     assert.ok(await kinSlot(db,vincent,"solo"));
@@ -517,7 +517,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     assert.ok(await kinSlot(db,vincent,"solo"));
     assert.equal(await kinSlot(db,vincent,"social"),false);
     await setEliminated(db,vincent,actor,false);
-    for(const requestId of ["888888888888888901","888888888888888902"]){
+    for(const requestId of ["888888888888888901","888888888888888902","888888888888888903"]){
       await generateSelfie(db,key,vincent,{...solo,requestId,details:"Coffee "+requestId});
       await finishDelivery(db,requestId,true);
     }
@@ -614,7 +614,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   }
 });
 
-test("non-eliminated registered Kins have two independent daily slots per automatic photo type",async t=>{
+test("independent Chicago daily limits: active Villa 3/6/2, other 3/6/0, eliminated 3/0/0",async t=>{
   const db=new PGlite();
   t.after(()=>db.close());
   const {kinSlot}=require("../dist/selfies/generation");
@@ -627,13 +627,23 @@ test("non-eliminated registered Kins have two independent daily slots per automa
     CREATE TABLE selfie_private.requests(bot_id text,kin_photo text,delivery_pending boolean DEFAULT false,
       delivered_at timestamptz DEFAULT now(),scene_hash text,reserved_cents int DEFAULT 25);`);
   await db.exec(await readFile("migrations/selfie-usage-reset.sql","utf8"));
-  for(const bot of selfieRoster.keys()){
-    for(const kind of ["solo","social"]){
-      for(let count=0;count<2;count++){
+  const eliminated=new Set(["1549286701933789214","1549569676244287598","1560264232443056158",
+    "1550315162291015781","1554503966916739112","1560261609274740777","1580406409038929942"]);
+  for(const id of eliminated)await db.query("INSERT INTO selfie_private.eliminated_islanders VALUES ($1)",[id]);
+  for(const [bot,kin] of selfieRoster){
+    const activeVilla=!eliminated.has(bot) && kin.channel==="1575498734324818000";
+    const limits={solo:3,social:eliminated.has(bot)?0:6,couple:activeVilla?2:0};
+    for(const [kind,limit] of Object.entries(limits)){
+      for(let count=0;count<limit;count++){
         assert.ok(await kinSlot(db,bot,kind));
         await db.query("INSERT INTO selfie_private.requests(bot_id,kin_photo) VALUES ($1,$2)",[bot,kind]);
       }
-      assert.equal(await kinSlot(db,bot,kind),false);
+      let reason;
+      assert.equal(await kinSlot(db,bot,kind,undefined,r=>reason=r),false);
+      assert.equal(reason,"daily_limit");
     }
   }
+  assert.equal((await db.query("SELECT count(*)::int n FROM selfie_private.requests")).rows[0].n,130);
+  await db.exec("UPDATE selfie_private.requests SET delivered_at=now()-interval '1 day'");
+  for(const kind of ["solo","social","couple"])assert.ok(await kinSlot(db,"1565179790552604762",kind));
 });
