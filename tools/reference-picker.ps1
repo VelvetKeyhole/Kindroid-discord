@@ -23,11 +23,11 @@ $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
 $form.Font = [Drawing.Font]::new('Segoe UI',10)
-function Add-PickerControl($type,$x,$y,$width,$height,$caption) {
+function Add-PickerControl($type,$x,$y,$width,$height,$caption,$parent=$form) {
     $control = New-Object "Windows.Forms.$type"
     $control.SetBounds($x,$y,$width,$height)
     $control.Text = $caption
-    $form.Controls.Add($control)
+    $parent.Controls.Add($control)
     return $control
 }
 $kin = Add-PickerControl ComboBox 16 16 330 32 ''
@@ -38,7 +38,8 @@ $slot.Items.AddRange(@('Face','Body','Secondary Angle'))
 $slot.SelectedIndex = 0
 $slots = @('face','body','angle')
 $status = Add-PickerControl Label 16 56 508 44 ''
-$preview = Add-PickerControl PictureBox 16 100 508 300 ''
+$preview = Add-PickerControl PictureBox 16 100 508 254 ''
+$pairings = Add-PickerControl Button 16 362 508 38 'Villa pairings...'
 $preview.SizeMode = 'Zoom'
 $preview.BackColor = [Drawing.Color]::WhiteSmoke
 $stored = Add-PickerControl Button 16 408 245 38 'Preview stored reference'
@@ -155,6 +156,76 @@ $bulk.Add_Click({
         $pending = @(Invoke-ReferencePicker pending)
         Confirm-GenerationSets $pending
     } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'OpenAI authorization') }
+})
+
+function Update-VillaPartners {
+    $partnerList.Items.Clear()
+    $clearPair.Enabled = $savePair.Enabled = $false
+    if ($islanderList.SelectedIndex -lt 0) { return }
+    $selected = $islanders[$islanderList.SelectedIndex]
+    $script:partners = @($people | Where-Object { $_.id -ne $selected.id })
+    foreach ($person in $partners) { [void]$partnerList.Items.Add($person.label) }
+    $clearPair.Enabled = [bool]$selected.partner
+}
+function Update-VillaWindow {
+    $islanderList.Items.Clear()
+    $pairReport.Items.Clear()
+    try {
+        $snapshot = Invoke-ReferencePicker pairings
+        $script:version = $snapshot.version
+        $script:people = @($snapshot.people)
+        $script:islanders = @($people | Where-Object { $_.islander })
+        foreach ($entry in $islanders) {
+            [void]$islanderList.Items.Add($entry.label)
+            $other = $people | Where-Object { $_.id -eq $entry.partner }
+            $label = if ($other) { $other.label } elseif ($entry.partner) { 'Unavailable partner' } else { 'Unassigned' }
+            [void]$pairReport.Items.Add("$($entry.label)  ->  $label")
+        }
+        if ($islanders.Count) { $islanderList.SelectedIndex = 0 }
+    } catch { [void][Windows.Forms.MessageBox]::Show($villaWindow,$_.Exception.Message) }
+}
+function Save-VillaPair($clear) {
+    if ($islanderList.SelectedIndex -lt 0) { return }
+    $selected = $islanders[$islanderList.SelectedIndex]
+    $targetId = 'clear'
+    $question = "Clear the official partner for $($selected.label)?"
+    if (!$clear) {
+        if ($partnerList.SelectedIndex -lt 0) { return }
+        $target = $partners[$partnerList.SelectedIndex]
+        $targetId = $target.id
+        $question = "Pair $($selected.label) with $($target.label)? This replaces both previous pairings."
+    }
+    if ([Windows.Forms.MessageBox]::Show($villaWindow,$question,'Villa pairings','YesNo','Question','Button2') -ne 'Yes') { return }
+    try { [void](Invoke-ReferencePicker save-pairing "$($selected.id):$targetId" $version confirmed) }
+    catch { [void][Windows.Forms.MessageBox]::Show($villaWindow,$_.Exception.Message) }
+    Update-VillaWindow
+}
+$pairings.Add_Click({
+    $villaWindow = New-Object Windows.Forms.Form
+    $villaWindow.Text = 'Official Villa pairings'
+    $villaWindow.ClientSize = [Drawing.Size]::new(760,420)
+    $villaWindow.StartPosition = 'CenterParent'
+    $villaWindow.Font = $form.Font
+    $pairReport = Add-PickerControl ListBox 16 16 728 200 '' $villaWindow
+    $pairReport.HorizontalScrollbar = $true
+    [void](Add-PickerControl Label 16 226 330 24 'Active Islander' $villaWindow)
+    [void](Add-PickerControl Label 370 226 370 24 'Official partner' $villaWindow)
+    $islanderList = Add-PickerControl ComboBox 16 252 340 32 '' $villaWindow
+    $partnerList = Add-PickerControl ComboBox 370 252 374 32 '' $villaWindow
+    $islanderList.DropDownStyle = $partnerList.DropDownStyle = 'DropDownList'
+    $islanderList.DropDownWidth = $partnerList.DropDownWidth = 560
+    $savePair = Add-PickerControl Button 16 300 240 40 'Assign or change partner' $villaWindow
+    $clearPair = Add-PickerControl Button 266 300 228 40 'Clear partner' $villaWindow
+    $refreshPairs = Add-PickerControl Button 504 300 240 40 'Refresh' $villaWindow
+    [void](Add-PickerControl Label 16 354 720 54 'Photos require approved Face and Body references for both partners. Assigning a partner does not grant consent or generate an image.' $villaWindow)
+    $savePair.Enabled = $clearPair.Enabled = $false
+    $islanderList.Add_SelectedIndexChanged({ Update-VillaPartners })
+    $partnerList.Add_SelectedIndexChanged({ $savePair.Enabled = $partnerList.SelectedIndex -ge 0 })
+    $savePair.Add_Click({ Save-VillaPair $false })
+    $clearPair.Add_Click({ Save-VillaPair $true })
+    $refreshPairs.Add_Click({ Update-VillaWindow })
+    try { Update-VillaWindow; [void]$villaWindow.ShowDialog($form) }
+    finally { $villaWindow.Dispose() }
 })
 try {
     $roster = @(Invoke-ReferencePicker roster)

@@ -1,6 +1,7 @@
 import {createHash} from "node:crypto";
 import {accounting,settings,Usage} from "./accounting";
 import {allowance,communityMembers} from "./members";
+import {currentPair} from "./gallery";
 import {selfieRoster} from "./roster";
 import type {Database} from "../database";
 import {check,readReference,slots,transaction} from "./registry";
@@ -16,7 +17,7 @@ interface Subject {
   revision:number;
 }
 export interface SelfieRequest extends Subject {
-  kind:"explicit"|"social"|"solo";
+  kind:"explicit"|"social"|"solo"|"couple";
   requestId:string;
   companions?:Subject[];
   requester:string;
@@ -37,7 +38,7 @@ function participants(req:SelfieRequest) {
 }
 
 export function photoPrompt(req:SelfieRequest,profile:Profile,others:Profile[]=[],counts=[3]) {
-  const automatic=req.kind==="solo" || req.kind==="social";
+  const automatic=req.kind==="solo" || req.kind==="social" || req.kind==="couple";
   const group=others.length>0;
   const subjects=participants(req);
   const placements=[[],[],["left","right"],["left","center","right"],["left","center-left","center-right","right"]];
@@ -105,7 +106,7 @@ async function edit(prompt:string,images:Buffer[],record:(usage?:Usage)=>void) {
 export class ReservationDenied extends Error {}
 
 // A pending public post holds a slot across midnight until Discord confirms its outcome.
-export async function kinSlot(db:Database,bot:string,kind:"social"|"solo",hash?:string,report?:(reason:string)=>void){
+export async function kinSlot(db:Database,bot:string,kind:"social"|"solo"|"couple",hash?:string,report?:(reason:string)=>void){
   const {rows:[state]}=await db.query(`WITH held AS (
     SELECT bot_id,kin_photo,delivery_pending FROM selfie_private.requests WHERE kin_photo IS NOT NULL AND
     (delivery_pending OR ((delivered_at AT TIME ZONE 'America/Chicago')::date =
@@ -142,13 +143,15 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
       const others=req.companions??[];
       check(!req.admin && selfieRoster.has(req.bot) && req.details && req.details.trim() &&
         (req.kind==="solo" ? !others.length && req.requester===req.bot :
+          (req.kind==="couple" && others.length===1 && req.requester===req.bot && !req.galleryChannel) ||
           req.kind==="social" && others.length===1 && others[0].bot===req.requester && !selfieRoster.has(req.requester)));
+      if(req.kind==="couple")check(await validCouple(db,req));
       hash=createHash("sha256").update(req.details.toLowerCase().replace(/[^\p{L}\p{N}]/gu,"")).digest("hex");
       if(!await kinSlot(db,req.bot,req.kind,hash)) throw new ReservationDenied("Kin photo unavailable.");
     } else if(!req.admin){
-      if(!control.community_enabled) throw new ReservationDenied("Community images are not enabled yet. You can register with /selfie-profile.");
+      if(!control.community_enabled) throw new ReservationDenied("Community images are not enabled yet. You can register with /selfie → profile.");
       const day=await allowance(db,req.requester);
-      if(!day.acknowledged) throw new ReservationDenied("Use /selfie-profile → Acknowledge public photos before requesting a public image.");
+      if(!day.acknowledged) throw new ReservationDenied("Use /selfie → profile → Register or review my profile before requesting a public image.");
       if(day.pending) throw new ReservationDenied("Your previous photo is still pending.");
       if(Number(day.remaining)<=0) throw new ReservationDenied("You've used today's photos. Come back after midnight Chicago time.");
     }
@@ -156,8 +159,8 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
     for(const subject of participants(req)){
       const {bot,revision}=subject;
       const member=subject!==req && !selfieRoster.has(bot);
-      if(member && bot!==req.requester && !(await communityMembers(db,req.requester,req.admin,bot)).length)
-        throw new ReservationDenied("That member is unavailable. Check your status in /selfie-profile → Register or review my profile. The selected person needs community consent and approved references.");
+      if(req.kind==="explicit" && member && bot!==req.requester && !(await communityMembers(db,req.requester,req.admin,bot)).length)
+        throw new ReservationDenied("That member is unavailable. Check your status in /selfie → profile → Register or review my profile. The selected person needs community consent and approved references.");
       const name=selfieRoster.get(bot)?.name??"your profile";
       const {rows:[state]}=await db.query(`
       SELECT EXISTS(SELECT FROM selfie_private.identities WHERE bot_id=$1 AND member_name IS NOT NULL
@@ -169,7 +172,7 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
         EXISTS(SELECT FROM selfie_private.requests WHERE $1 IN (bot_id,companion_id,companion2_id,companion3_id) AND status='pending') AS pending`,
       [bot,revision,req.kind==="social",req.galleryChannel??null]);
       const labels={face:"Face",body:"Body",angle:"Secondary Angle"};
-      if(member && !state.consent) throw new ReservationDenied("Use /selfie-profile to opt in, then ask an administrator to upload and approve your photos.");
+      if(member && !state.consent) throw new ReservationDenied("Use /selfie → profile to opt in, then ask an administrator to upload and approve your photos.");
       sets.push(state.active);
       const missing=slots.filter(slot=>slot!=="angle" && !state.active.includes(slot)).map(slot=>labels[slot]);
       if(member && (missing.length || !state.approved)) throw new ReservationDenied(
@@ -201,9 +204,16 @@ export async function reserve(db:Database,req:SelfieRequest,load?:(sets:string[]
   });
 }
 
+export async function validCouple(db:Database,request:SelfieRequest){
+  const pair=await currentPair(db,request.bot);
+  const partner=request.companions?.[0];
+  return !!pair && pair.partner===partner?.bot && pair.revision===request.revision &&
+    pair.other_revision===partner?.revision;
+}
+
 async function approved(db:Database,req:Subject,request:SelfieRequest) {
   const {admin,requester}=request;
-  if(!selfieRoster.has(req.bot) && req.bot!==requester)
+  if(request.kind==="explicit" && !selfieRoster.has(req.bot) && req.bot!==requester)
     check((await communityMembers(db,requester,admin,req.bot)).length===1);
   const {rows}=await db.query<{appearance:string;features:string}>(`SELECT appearance,features FROM selfie_private.identities, selfie_private.control
     WHERE singleton AND NOT paused AND ($3 OR community_enabled) AND (member_name IS NULL OR (opted_in_at IS NOT NULL AND (NOT $4 OR social_consent_at IS NOT NULL)
@@ -243,12 +253,14 @@ export async function generateSelfie(db:Database,key:Buffer,authenticatedBot:str
     const profile=await approved(db,req,req);
     const others:Profile[]=[];
     for(const subject of subjects.slice(1)) others.push(await approved(db,subject,req));
+    if(req.kind==="couple")check(await validCouple(db,req));
     const prompt=photoPrompt(req,profile,others,counts);
     stage="OpenAI transport failed or returned an unreadable image.";
     const attachment=await edit(prompt,images,value=>{usage=accounting(value);});
     status="complete";
     stage="Image generated but the final approval or pause check failed.";
     for(const subject of subjects) await approved(db,subject,req);
+    if(req.kind==="couple")check(await validCouple(db,req));
     ready=true;
     return {attachment,name:"selfie.png"};
   } catch (error) {

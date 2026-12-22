@@ -5,6 +5,9 @@ import {selfieRoster} from "./roster";
 export async function profileConsent(db:Database,id:string) {
   const {rows:[state]}=await db.query(`SELECT
     EXISTS(SELECT FROM selfie_private.public_output_consent WHERE user_id=$1) AS published,
+    i.speakeasy_consent_at IS NOT NULL AND i.opted_in_at IS NOT NULL AS unified,
+    coalesce(i.generation_revision=i.revision,false) AS approved,
+    (SELECT count(*) FROM selfie_private.refs WHERE bot_id=$1 AND retired_at IS NULL AND slot IN ('face','body'))=2 AS complete,
     i.opted_in_at IS NOT NULL AS registered, i.social_consent_at IS NOT NULL AS social,
     i.opted_in_at IS NOT NULL AND i.community_consent_at IS NOT NULL AS community
     FROM (SELECT $1::text AS id) u LEFT JOIN selfie_private.identities i
@@ -15,51 +18,34 @@ export async function profileConsent(db:Database,id:string) {
 
 // Called only with the authenticated interaction user. No user-supplied target ID.
 export async function memberProfile(db:Database,user:{id:string;bot:boolean;displayName:string},
-  displayName:string,action:string,gallery?:string) {
+  displayName:string,action:string) {
   check(!user.bot && /^[1-9]\d{16,19}$/.test(user.id) && !selfieRoster.has(user.id));
-  if(action==="gallery"){
-    check(gallery && /^[1-9]\d{16,19}$/.test(gallery));
-    const result=await db.query(`UPDATE selfie_private.identities SET gallery_consent_channel=$2
-      WHERE bot_id=$1 AND member_name IS NOT NULL AND opted_in_at IS NOT NULL
-      AND social_consent_at IS NOT NULL RETURNING bot_id`,[user.id,gallery]);
-    return result.rows.length?"Gallery social photos enabled.":"Enable Kin-initiated social photos first.";
-  }
-  if(action==="social" || action==="unsocial"){
-    const result=await db.query(`UPDATE selfie_private.identities SET social_consent_at=CASE WHEN $2 THEN now() END,
-      gallery_consent_channel=CASE WHEN $2 THEN gallery_consent_channel END
-      WHERE bot_id=$1 AND member_name IS NOT NULL AND opted_in_at IS NOT NULL RETURNING bot_id`,[user.id,action==="social"]);
-    if(!result.rows.length) return "Register your profile first.";
-    return action==="social"?"Kin-initiated public photos enabled for your direct conversations.":"Kin-initiated photos disabled. Other permissions are unchanged.";
-  }
   if(action==="withdraw"){
-    await db.query(`UPDATE selfie_private.identities SET social_consent_at=NULL,gallery_consent_channel=NULL,community_consent_at=NULL,opted_in_at=NULL,generation_revision=NULL
+    await db.query(`UPDATE selfie_private.identities SET speakeasy_consent_at=NULL,social_consent_at=NULL,gallery_consent_channel=NULL,community_consent_at=NULL,opted_in_at=NULL,generation_revision=NULL
       WHERE bot_id=$1 AND member_name IS NOT NULL`,[user.id]);
     return "Future use of your references is disabled. Stored files are not deleted. Requests already sent cannot be recalled.";
-  }
-  if(action==="acknowledge"){
-    await db.query("INSERT INTO selfie_private.public_output_consent(user_id) VALUES($1) ON CONFLICT DO NOTHING",[user.id]);
-    return "Public photo visibility acknowledged. Your reference permissions are unchanged.";
   }
   if(action==="extend"){
     // A late button click cannot re-register a withdrawn member.
     const result=await db.query(`WITH updated AS (
-      UPDATE selfie_private.identities SET community_consent_at=coalesce(community_consent_at,now())
+      UPDATE selfie_private.identities SET speakeasy_consent_at=coalesce(speakeasy_consent_at,now()), social_consent_at=coalesce(social_consent_at,now()), community_consent_at=coalesce(community_consent_at,now())
       WHERE bot_id=$1 AND member_name IS NOT NULL AND opted_in_at IS NOT NULL RETURNING bot_id
     ), visibility AS (
       INSERT INTO selfie_private.public_output_consent(user_id) SELECT bot_id FROM updated ON CONFLICT DO NOTHING
     ) SELECT bot_id FROM updated`,[user.id]);
     check(result.rows.length===1);
-    return "Community photos enabled. Your profile and reference approvals are unchanged. No further confirmation is needed.";
+    return "Speakeasy participation enabled. Your profile and reference approvals are unchanged. No further confirmation is needed.";
   }
   check(action==="register");
-  const result=await db.query(`WITH registered AS (INSERT INTO selfie_private.identities AS i(bot_id,member_name,opted_in_at,community_consent_at)
-    VALUES ($1,$2,now(),now()) ON CONFLICT(bot_id) DO UPDATE SET member_name=excluded.member_name,
-      community_consent_at=coalesce(i.community_consent_at,now()),opted_in_at=coalesce(i.opted_in_at,now()) WHERE i.member_name IS NOT NULL RETURNING bot_id), visibility AS (
+  const result=await db.query(`WITH registered AS (INSERT INTO selfie_private.identities AS i(bot_id,member_name,opted_in_at,community_consent_at,social_consent_at,speakeasy_consent_at)
+    VALUES ($1,$2,now(),now(),now(),now()) ON CONFLICT(bot_id) DO UPDATE SET member_name=excluded.member_name,
+      social_consent_at=coalesce(i.social_consent_at,now()),speakeasy_consent_at=coalesce(i.speakeasy_consent_at,now()),
+      community_consent_at=coalesce(i.community_consent_at,now()),opted_in_at=coalesce(i.opted_in_at,now()) WHERE i.member_name IS NOT NULL AND i.opted_in_at IS NULL RETURNING bot_id), visibility AS (
       INSERT INTO selfie_private.public_output_consent(user_id) SELECT bot_id FROM registered ON CONFLICT DO NOTHING
     ) SELECT bot_id FROM registered`,
     [user.id,displayName || user.displayName]);
   check(result.rows.length===1);
-  return "Community registration confirmed. Existing approved references need no changes. If new, privately provide Face and Body photos to your administrator for upload and approval. Secondary Angle is optional. Choose With → Me for your own photo. Use /selfie-profile withdraw to stop future use.";
+  return "Speakeasy participation enabled.";
 }
 
 export async function allowance(db:Database,user:string) {

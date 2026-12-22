@@ -15,13 +15,9 @@ import {spendingReport} from "./accounting";
 import {profileConsent,memberProfile,finishDelivery,grant,communityMembers} from "./members";
 
 const profileCommand=new SlashCommandBuilder().setName("selfie-profile")
-  .setDescription("Manage your own private reference photos for requested images")
+  .setDescription("Register, review or withdraw from Speakeasy photography")
   .addStringOption(o=>o.setName("action").setDescription("Your consent").setRequired(true).addChoices(
     {name:"Register or review my profile",value:"register"},
-    {name:"Acknowledge public photos (no change to references)",value:"acknowledge"},
-    {name:"Allow Kin-initiated social photos",value:"social"},
-    {name:"Allow social photos in Beyond the Villa",value:"gallery"},
-    {name:"Stop Kin-initiated social photos",value:"unsocial"},
     {name:"Withdraw permission for future use",value:"withdraw"}));
 
 const server="1543388507756691548";
@@ -44,19 +40,30 @@ export function choices(bot:string,query:string,members:{bot_id:string;member_na
 const selections=["with","with2","with3"];
 export const selfieCommand = (bot:string) => {
   const command=new SlashCommandBuilder().setName("selfie")
-  .setDescription("Request a photo of this Kin. Member photos are posted publicly here.").setDefaultMemberPermissions(null)
+  .setDescription("Request a photo (public for members), or choose profile to register, review or withdraw.").setDefaultMemberPermissions(null)
   .addStringOption(o=>o.setName("perspective").setDescription("Camera perspective (default: selfie)").addChoices(
     ...Object.keys(perspectives).map(value=>({name:value,value}))))
   .addStringOption(o=>o.setName("details").setDescription("Describe the image in your own words (sent to OpenAI)"));
   for(const name of selections) command.addStringOption(o=>o.setName(name).setDescription("Search for a Kin, Me or a registered member").setAutocomplete(true));
-  return command.addStringOption(o=>o.setName("visibility").setDescription("Administrator only. Default private for admins. Member photos are always public.").setAutocomplete(true));
+  command.addStringOption(o=>o.setName("visibility").setDescription("Administrator only. Default private for admins. Member photos are always public.").setAutocomplete(true));
+  return command.addStringOption(o=>o.setName("profile").setDescription("Manage participation privately without generating a photo").addChoices(
+    {name:"Register or review my profile",value:"register"},{name:"Withdraw participation",value:"withdraw"}));
 };
 
 const posting=["ViewChannel","SendMessages","AttachFiles"] as const;
 const publicNotice="Original reference files stay private. Finished photos requested by regular members are posted publicly in the approved channel. "+
   "Admins may choose private delivery. AI images may contain mistakes or be rejected. "+
-  "Use /selfie-profile → Withdraw to stop future use of your likeness. Existing posts remain visible.";
-const communityNotice="Other registered community members and administrators can select you by name and use your approved references with OpenAI for group photos without asking you each time. ";
+  "Use /selfie → profile → Withdraw to stop future use of your likeness. Existing posts remain visible.";
+const agreement="I agree to private storage of my Face and Body references and optional Secondary Angle, and their use with OpenAI for my own photos, group photos requested by other registered members or admins, and spontaneous Kin photos with me during conversations or with my official Villa partner. "+
+  "My display name will be searchable by eligible requesters. Finished photos and optional captions may be published in designated Speakeasy channels, including Inside the Villa, without asking me each time. "+publicNotice;
+
+function summary(state:Awaited<ReturnType<typeof profileConsent>>){
+  if(!state.registered)return "No active registration.";
+  const permissions=state.unified?"Personal, community, Kin social and official partner photos enabled":
+    "Existing permissions: personal"+(state.community?", community":"")+(state.social?", Kin social":"")+". Official partner photos off";
+  return permissions+". "+(!state.complete?"Privately provide Face and Body images to your administrator.":
+    !state.approved?"Awaiting administrator approval of current references.":"Face and Body approved.");
+}
 
 function manualChannel(home:string,channel:string,admin:boolean){
   return channel===home || (admin && channel===galleryId());
@@ -94,49 +101,30 @@ export async function handleSelfie(i:ChatInputCommandInteraction, pool:Pool, key
     await i.editReply({content,allowedMentions:{parse:[]}});
     return;
   }
-  if(i.commandName==="selfie-profile"){
-    const action=i.options.getString("action",true);
-    const gallery=galleryId();
-    const update=(value:string)=>memberProfile(pool,i.user,i.inCachedGuild()?i.member.displayName:i.user.displayName,value,gallery);
+  const action=manual?i.options.getString("profile"):i.commandName==="selfie-profile"?i.options.getString("action",true):null;
+  if(action!==null){
+    if(action!=="register" && action!=="withdraw"){
+      await i.editReply("Use /selfie → profile → Register or review my profile.");return;
+    }
     let operation=action;
-    if(action!=="withdraw" && action!=="unsocial"){
-      const state=await profileConsent(pool,i.user.id).catch(()=>null);
-      if(!state){
-        await i.editReply({content:"Could not check your profile. Please try again."});
-        return;
-      }
-      const register=action==="register";
-      if(action==="social" && (!state.registered || state.social)){
-        await i.editReply({content:state.social?"Social photos already enabled.":"Register your profile first."});
-        return;
-      }
-      if(action==="gallery" && (!gallery || !state.social)){
-        await i.editReply({content:gallery?"Enable Kin-initiated social photos first.":"Gallery unavailable."});
-        return;
-      }
-      if(action!=="social" && action!=="gallery" && (register?state.community:state.published)){
-        await i.editReply({content:register?"Already registered for personal and community photos. No further consent is needed.":"Public visibility already acknowledged."});
-        return;
-      }
-      if(register && state.registered) operation="extend";
-      const intro=action==="gallery"?
-        `I also allow eliminated Islanders I directly chat with to use my approved references with OpenAI to post photos of us and optional captions inspired by our conversation in <#${gallery}>, visible outside the original chat. Stop Kin-initiated social photos to revoke both permissions. `:
-        action==="social"?"When you directly chat with a Kin, it may use your approved references with OpenAI to create and publicly post a photo of you together in that channel without a request. Choose Stop Kin-initiated social photos to opt out. ":operation==="extend"?"Your existing profile and reference approvals stay unchanged. "+communityNotice
-        : register?"I agree to private storage and use of my approved references with OpenAI for my own photos. "+communityNotice
-        : "This only acknowledges public delivery. It does not authorize other people to use your likeness. ";
+    if(action==="register"){
+      const state=await profileConsent(pool,i.user.id);
+      if(state.unified){await i.editReply({content:summary(state)});return;}
+      if(state.registered)operation="extend";
       const button=new ButtonBuilder().setCustomId(i.id).setStyle(ButtonStyle.Primary)
-        .setLabel(action==="gallery"?"Allow public gallery photos":action==="social"?"Allow Kin-initiated public photos":operation==="extend"?"Allow community photos":register?"Agree to personal and community photos":"I acknowledge public photos");
-      const message=await i.editReply({content:intro+publicNotice,
+        .setLabel("Accept Speakeasy photo agreement");
+      const message=await i.editReply({content:summary(state)+"\n\n"+agreement,
         components:[new ActionRowBuilder<ButtonBuilder>().addComponents(button)]});
       const click=await message.awaitMessageComponent({componentType:ComponentType.Button,time:120000,
         filter:b=>b.user.id===i.user.id && b.customId===i.id}).catch(()=>null);
       if(!click){
-        await i.editReply({content:"No changes made. Run /selfie-profile to try again.",components:[]});
+        await i.editReply({content:"No changes made. Choose profile in /selfie to try again.",components:[]});
         return;
       }
       await click.deferUpdate();
     }
-    const content=await update(operation).catch(()=>"Profile update not confirmed. Please retry or contact your administrator.");
+    const content=await memberProfile(pool,i.user,i.inCachedGuild()?i.member.displayName:i.user.displayName,operation)
+      .then(async result=>action==="withdraw"?result:summary(await profileConsent(pool,i.user.id))).catch(()=>"Profile update not confirmed. Please retry or contact your administrator.");
     await i.editReply({content,components:[],allowedMentions:{parse:[]}});
     return;
   }
@@ -303,7 +291,7 @@ async function registerKin(client:Client){
     const ensure=(data:typeof definition)=>ensureCommand(guild,data);
     const verified=await ensure(definition);
     check(verified.applicationId===bot && verified.defaultMemberPermissions===null);
-    check(verified.options.length===6 && verified.options.every(o=>o.type===3 && !o.required));
+    check(verified.options.length===7 && verified.options.some(o=>o.name==="profile") && verified.options.every(o=>o.type===3 && !o.required));
     const visibility=verified.options.find(o=>o.name==="visibility");
     check(visibility && "autocomplete" in visibility && visibility.autocomplete);
     for(const name of selections){

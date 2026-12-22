@@ -69,6 +69,34 @@ export class ReferenceAdmin {
     check(typeof bot==="string" && snowflake.test(bot) && (this.bots.has(bot)||this.members.has(bot)),"Unknown bot");
   }
 
+  async villaPairings() {
+    const {villaKin}=await import("./gallery");
+    const proof=createHmac("sha256",this.key).update("selfie-registry-v1").digest("hex");
+    check((await this.db.query("SELECT singleton FROM selfie_private.control WHERE singleton AND key_check=$1",[proof])).rows.length,"Wrong storage key");
+    const {rows}=await this.db.query("SELECT islander,partner FROM selfie_private.villa_couples ORDER BY islander");
+    const removed=await this.db.query("SELECT bot_id FROM selfie_private.eliminated_islanders");
+    const active=[...this.bots].filter(id=>villaKin(id)&&!removed.rows.some(r=>r.bot_id===id));
+    const {rows:humans}=await this.db.query(`SELECT bot_id FROM selfie_private.identities
+      WHERE member_name IS NOT NULL AND opted_in_at IS NOT NULL AND speakeasy_consent_at IS NOT NULL`);
+    const allowed=humans.map(r=>String(r.bot_id)).filter(id=>this.members.has(id));
+    const version=createHmac("sha256",this.key).update(JSON.stringify(rows)).digest("hex");
+    return {active,allowed,pairs:rows,version};
+  }
+
+  async assignPartner(bot:string,partner:string|null,version:string) {
+    return transaction(this.db,async()=>{
+      await this.db.query("LOCK TABLE selfie_private.eliminated_islanders IN SHARE MODE");
+      await this.db.query("LOCK TABLE selfie_private.villa_couples IN SHARE ROW EXCLUSIVE MODE");
+      const state=await this.villaPairings();
+      check(version===state.version,"Pairings changed. Refresh before saving.");
+      check(state.active.includes(bot) && bot!==partner &&
+        (partner===null || state.active.includes(partner) || state.allowed.includes(partner)),"Unavailable partner or Islander");
+      await this.db.query("DELETE FROM selfie_private.villa_couples WHERE islander IN ($1,$2) OR partner IN ($1,$2)",[bot,partner]);
+      if(partner)await this.db.query("INSERT INTO selfie_private.villa_couples(islander,partner,changed_by) VALUES ($1,$2,$3)",[bot,partner,this.actor]);
+      return {saved:true};
+    });
+  }
+
   async generationStatus(bot?:string) {
     const ids=[...this.bots,...this.members].filter(id=>(selfieRoster.has(id)||this.members.has(id)) && (!bot || bot===id));
     if(bot) check(ids.includes(bot),"Unknown bot");

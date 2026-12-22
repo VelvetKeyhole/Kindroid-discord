@@ -118,7 +118,8 @@ test("private Vincent command binds revision 3 and returns only the generated at
   await run({user,options:options({with:adrian,with2:"me",with3:"1566677727313006654"})});
   assert.deepEqual(fake.mock.calls.at(-1).arguments[3].companions.map(p=>p.bot),[adrian,user.id,"1566677727313006654"]);
   assert.equal(deliveries.at(-1),true);
-  const profile={user,commandName:"selfie-profile",inCachedGuild:()=>false,options:options({action:"acknowledge"})};
+  const profile={user,inCachedGuild:()=>false,options:options({profile:"register"})};
+  const beforeProfile=fake.mock.callCount();
   let confirmed=false;
   pool.query=async()=>({rows:[{registered:false,published:false,community:false}]});
   await run({...profile,editReply:async p=>{
@@ -131,18 +132,20 @@ test("private Vincent command binds revision 3 and returns only the generated at
     }};
   }});
   assert.ok(confirmed);
-  const review={...profile,options:options({action:"register"})};
-  pool.query=async()=>({rows:[{registered:true,published:true,community:true}]});
+  const review={...profile,commandName:"selfie-profile",options:options({action:"register"})};
+  pool.query=async()=>({rows:[{registered:true,published:true,community:true,unified:true,complete:true,approved:true}]});
   await run(review);
-  assert.match(reply.content,/Already registered/);
+  assert.match(reply.content,/Face and Body approved/);
   assert.equal(reply.components,undefined);
   pool.query=async()=>({rows:[{registered:true,published:true,community:false}]});
   await run({...review,editReply:async p=>{
     if(!p.components.length)return;
-    assert.match(p.content,/existing profile.*Other registered community members/);
-    assert.equal(p.components[0].components[0].data.label,"Allow community photos");
+    assert.match(p.content,/Existing permissions[\s\S]*other registered members.*official Villa partner/);
+    assert.equal(p.components[0].components[0].data.label,"Accept Speakeasy photo agreement");
     return {awaitMessageComponent:async()=>({deferUpdate:async()=>{}})};
   }});
+  await run({...profile,options:options({profile:"withdraw"})});
+  assert.equal(fake.mock.callCount(),beforeProfile);
   const cmd={commandName:"selfie-grant",options:{getUser:()=>user,getMember:()=>user,getInteger:()=>null}};
   let writes=0;
   pool.connect=async()=>({release(){},query:async(sql,args)=>{
@@ -153,13 +156,13 @@ test("private Vincent command binds revision 3 and returns only the generated at
   await run(cmd);assert.equal(writes,1);assert.match(reply.content,/2 remaining/);
 });
 
-test("six optional fields and exactly the other seventeen named Kins",()=>{
+test("seven optional fields and exactly the other seventeen named Kins",()=>{
   const {photoPrompt}=require("../dist/selfies/generation");
   const {selfieCommand}=require("../dist/selfies/discord");
   const {selfieRoster}=require("../dist/selfies/roster");
   for(const bot of selfieRoster.keys()){
     const opts=selfieCommand(bot).toJSON().options;
-    assert.deepEqual(opts.map(o=>o.name),["perspective","details","with","with2","with3","visibility"]);
+    assert.deepEqual(opts.map(o=>o.name),["perspective","details","with","with2","with3","visibility","profile"]);
     for(const option of opts.slice(2,5)) assert.ok(option.autocomplete&&!option.choices);
     const {choices}=require("../dist/selfies/discord");
     assert.deepEqual(new Map(choices(bot,"",[],[]).map(c=>[c.value,c.name])),
@@ -200,6 +203,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   await db.exec(await readFile("migrations/selfie-initiated.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-islanders.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-gallery.sql","utf8"));
+  await db.exec(await readFile("migrations/selfie-couples.sql","utf8"));
   await db.exec(await readFile("migrations/selfie-usage-reset.sql","utf8"));
   const key=randomBytes(32),actor="333333333333333333",bot="111111111111111111",other="222222222222222222";
   const admin=(id=actor,secret=key)=>new ReferenceAdmin(db,secret,id,new Set([actor]),new Set([bot,other]));
@@ -354,10 +358,10 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     const photo={...request,admin:false,requester:user.id,requestId:"888888888888888888",companions:[{bot:user.id,revision:2}]};
     await assert.rejects(reserve(db,photo),/not enabled/);
     await db.exec("UPDATE selfie_private.control SET community_enabled=true");
-    await assert.rejects(reserve(db,photo),/Acknowledge/);
-    await memberProfile(db,user,"Test","acknowledge");
+    await assert.rejects(reserve(db,photo),/Register or review/);
+    await db.query("INSERT INTO selfie_private.public_output_consent(user_id) VALUES ($1)",[user.id]);
     await assert.rejects(reserve(db,photo),/opt in/);
-    for(const name of ["Test","Changed"]) await memberProfile(db,user,name,"register");
+    await memberProfile(db,user,"Changed","register");
     assert.deepEqual((await db.query("SELECT member_name FROM selfie_private.identities WHERE member_name IS NOT NULL")).rows,[{member_name:"Changed"}]);
     const manager=new ReferenceAdmin(db,key,actor,new Set([actor]),new Set(),new Set([user.id]));
     await assert.rejects(reserve(db,photo),/upload/);
@@ -370,8 +374,8 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await assert.rejects(reserve(db,photo),/approve/);
     await manager.approveGeneration(entries);
     await db.exec("DELETE FROM selfie_private.public_output_consent");
-    await assert.rejects(reserve(db,photo),/Acknowledge/);
-    await memberProfile(db,user,"Changed","acknowledge");
+    await assert.rejects(reserve(db,photo),/Register or review/);
+    await memberProfile(db,user,"Changed","extend");
     assert.equal((await manager.generationStatus(user.id))[0].authorized,true);
     network.mock.mockImplementation(async()=>({ok:false,status:429,json:async()=>({})}));
     await assert.rejects(generateSelfie(db,key,vincent,photo),/429/);
@@ -407,12 +411,12 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     const mixed={...photo,requestId:"888888888888888892",companions:[photo.companions[0],{bot:guest.id,revision:2},pair.companions[0]]};
     await assert.rejects(reserve(db,mixed),/unavailable/);
     await guestAdmin.approveGeneration([{id:guest.id,revision:2}]);
-    await db.query("UPDATE selfie_private.identities SET community_consent_at=NULL WHERE bot_id=$1",[guest.id]);
+    await db.query("UPDATE selfie_private.identities SET community_consent_at=NULL,social_consent_at=NULL,speakeasy_consent_at=NULL WHERE bot_id=$1",[guest.id]);
     await assert.rejects(reserve(db,mixed),/unavailable/);
     const {profileConsent}=require("../dist/selfies/members");
     assert.equal((await profileConsent(db,guest.id)).community,false);
     await memberProfile(db,guest,"Alice","extend");
-    assert.deepEqual(await profileConsent(db,guest.id),{registered:true,community:true,published:true,social:false});
+    assert.deepEqual(await profileConsent(db,guest.id),{registered:true,community:true,published:true,social:true,unified:true,complete:true,approved:true});
     assert.equal((await guestAdmin.generationStatus(guest.id))[0].authorized,true);
     const matches=choices(vincent,"alice",await communityMembers(db,user.id,false),[]);
     assert.equal(matches[0].value,"member:"+guest.id);
@@ -448,8 +452,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     const beforeSocial=await allowance(db,user.id);
     const social={...photo,kind:"social",details:"Making pasta together",direction:"Green apron\nCourtyard\nOver the shoulder",requestId:"888888888888888895",companions:[photo.companions[0]]};
     const solo={...social,kind:"solo",details:"Tasting pasta alone",direction:"Red silk shirt\nHarbor\nFull-length portrait",companions:[],requester:vincent,requestId:"888888888888888896"};
-    await assert.rejects(reserve(db,social),/opt in/);
-    await memberProfile(db,user,"Changed","social");
+    assert.ok((await profileConsent(db,user.id)).social);
     await assert.rejects(reserve(db,{...social,requester:guest.id}));
     await assert.rejects(reserve(db,{...solo,companions:social.companions}));
     network.mock.mockImplementation(async(_,opts)=>{
@@ -481,7 +484,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     const galleryChannel="1584359284563775530";
     const secondSocial={...social,details:"Sharing tiramisu",galleryChannel,requestId:"888888888888888898"};
     await assert.rejects(reserve(db,secondSocial),/opt in/);
-    await memberProfile(db,user,"Changed","gallery",galleryChannel);
+    await db.query("UPDATE selfie_private.identities SET gallery_consent_channel=$1 WHERE bot_id=$2",[galleryChannel,user.id]);
     for(const extra of [secondSocial,{...solo,details:"Sipping espresso",requestId:"888888888888888899"}]){
       assert.ok(await kinSlot(db,vincent,extra.kind));
       await generateSelfie(db,key,vincent,extra);
@@ -501,6 +504,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     assert.equal((await db.query("SELECT bot_id FROM selfie_private.eliminated_islanders")).rows[0].bot_id,vincent);
     await db.exec("UPDATE selfie_private.control SET lifetime_cents=(SELECT sum(reserved_cents) FROM selfie_private.requests)");
     assert.equal(await kinSlot(db,carl,"solo"),false);
+    assert.equal(await kinSlot(db,carl,"couple"),false);
     await db.exec("UPDATE selfie_private.control SET lifetime_cents=4500");
     assert.deepEqual(await allowance(db,user.id),beforeSocial);
     const reset="INSERT INTO selfie_private.kin_usage_resets(chicago_day) VALUES ((now() AT TIME ZONE 'America/Chicago')::date) ON CONFLICT DO NOTHING";
@@ -528,9 +532,79 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     await setEliminated(db,vincent,actor,false);
     assert.ok(await kinSlot(db,vincent,"social"));
     await assert.rejects(reserve(db,solo),/unavailable/);
-    await memberProfile(db,user,"Changed","unsocial");
-    await assert.rejects(reserve(db,{...social,details:"different"}),/opt in/);
+    const coupleAdmin=new ReferenceAdmin(db,key,actor,new Set([actor]),new Set(),new Set([user.id]));
+    const {currentPair}=require("../dist/selfies/gallery");
+    const managerPairs=new ReferenceAdmin(db,key,actor,new Set([actor]),new Set([vincent,carl,adrian]),new Set([user.id]));
+    const snapshot=()=>managerPairs.villaPairings();
+    const assign=async id=>managerPairs.assignPartner(vincent,id,(await snapshot()).version);
+    const original=await snapshot();
+    assert.ok(original.allowed.includes(user.id));
+    assert.ok(original.active.includes(carl));
+    await assert.rejects(assign(vincent));
+    await assert.rejects(assign("777777777777777779"));
+    await assign(carl);
+    await assert.rejects(managerPairs.assignPartner(vincent,null,original.version),/changed/);
+    await assign(null);
+    assert.deepEqual((await snapshot()).pairs,[]);
+    const paired=()=>currentPair(db,vincent);
+    assert.equal(await paired(),undefined);
+    await assign(carl);
+    assert.equal((await currentPair(db,carl)).partner,vincent);
+    await setEliminated(db,carl,actor,true);
+    assert.equal(await paired(),undefined);
+    await assert.rejects(assign(carl));
+    await setEliminated(db,carl,actor,false);
+    assert.equal(await paired(),undefined);
+    assert.ok((await snapshot()).active.includes(carl));
+    await assign(user.id);
+    const couple={...solo,kind:"couple",companions:social.companions,direction:social.direction};
+    await db.query("UPDATE selfie_private.identities SET speakeasy_consent_at=NULL WHERE bot_id=$1",[user.id]);
+    assert.equal(await paired(),undefined);
+    await memberProfile(db,user,"Changed","extend");
+    assert.equal((await paired()).partner,user.id);
+    await db.query("UPDATE selfie_private.refs SET retired_at=now() WHERE bot_id=$1 AND slot='body'",[user.id]);
+    assert.equal(await paired(),undefined);
+    await db.query("UPDATE selfie_private.refs SET retired_at=NULL WHERE bot_id=$1 AND slot='body'",[user.id]);
+    await coupleAdmin.revokeGeneration(user.id,2);
+    assert.equal(await paired(),undefined);
+    await coupleAdmin.approveGeneration(entries);
+    await assign(carl);
+    await assert.rejects(reserve(db,couple));
+    await assign(user.id);
+    network.mock.mockImplementation(async(_,opts)=>{
+      assert.equal(opts.body.getAll("image[]").length,5);
+      return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}]})};
+    });
+    const beforeCouple=await allowance(db,user.id);
+    const atLimit={...couple,requestId:"888888888888888920",details:"At the shore"};
+    await db.exec("UPDATE selfie_private.control SET lifetime_cents=(SELECT sum(reserved_cents) FROM selfie_private.requests)");
+    await assert.rejects(reserve(db,atLimit),/unavailable/);
+    await db.exec("UPDATE selfie_private.control SET lifetime_cents=4500");
+    network.mock.mockImplementationOnce(async()=>{
+      await assign(carl);
+      return {ok:true,json:async()=>({data:[{b64_json:"iVBORw0KGgo="}]})};
+    });
+    await assert.rejects(generateSelfie(db,key,vincent,atLimit),/final approval/);
+    await assign(user.id);
+    assert.ok(await kinSlot(db,vincent,"couple"));
+    const held=await db.query("SELECT reserved_cents,delivery_pending,delivered_at FROM selfie_private.requests WHERE request_id=$1",[atLimit.requestId]);
+    assert.deepEqual(held.rows,[{reserved_cents:25,delivery_pending:false,delivered_at:null}]);
+    for(let i=0;i<3;i++){
+      const requestId="88888888888888891"+i;
+      assert.ok(await kinSlot(db,vincent,"couple"));
+      await generateSelfie(db,key,vincent,{...couple,requestId,details:"Couple at the pool "+i});
+      assert.equal(await kinSlot(db,vincent,"couple"),false);
+      await finishDelivery(db,requestId,i!==0);
+    }
+    assert.equal(await kinSlot(db,vincent,"couple"),false);
+    assert.ok(await kinSlot(db,vincent,"social"));
+    assert.ok(await kinSlot(db,vincent,"solo"));
+    assert.deepEqual(await allowance(db,user.id),beforeCouple);
     await memberProfile(db,user,"Changed","withdraw");
+    assert.equal(await paired(),undefined);
+    await assert.rejects(assign(user.id));
+    await assert.rejects(reserve(db,{...social,details:"different"}),/opt in/);
+    assert.equal((await profileConsent(db,user.id)).unified,false);
     await assert.rejects(reserve(db,photo),/opt in/);
     assert.equal(accounting({output_tokens:824}).micros,null);
     assert.equal(accounting({input_tokens_details:{text_tokens:100,image_tokens:4000},

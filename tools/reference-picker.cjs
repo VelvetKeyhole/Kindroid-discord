@@ -33,6 +33,19 @@ async function picker([operation,bot,slot,revision,file,digest]) {
     "Invalid database URL. Use node tools/start-picker.cjs");
   return withReferenceAdmin(async(admin,bots,members)=>{
     if (operation==="roster") return roster(bots,members);
+    if (operation==="pairings") {
+      const {active,allowed,pairs,version}=await admin.villaPairings();
+      const people=(await roster(bots,members)).filter(p=>active.includes(p.id)||allowed.includes(p.id));
+      return {version,people:people.map(p=>{
+        const pair=pairs.find(r=>r.islander===p.id||r.partner===p.id);
+        return {...p,islander:active.includes(p.id),partner:pair?(pair.islander===p.id?pair.partner:pair.islander):null};
+      })};
+    }
+    if (operation==="save-pairing") {
+      check(revision==="confirmed","Confirmation required");
+      const [id,partner]=bot.split(":");
+      return admin.assignPartner(id,partner==="clear"?null:partner,slot);
+    }
     if (operation==="pending") return (await admin.generationStatus()).filter(r=>r.complete&&!r.authorized);
     if (operation==="authorize") {
       check(slot==="confirmed","Confirmation required");
@@ -62,6 +75,11 @@ async function picker([operation,bot,slot,revision,file,digest]) {
 }
 
 function diagnostic(e,operation){
+  if(["pairings","save-pairing"].includes(operation)){
+    if(e.code==="42P01")return "Villa pairings need the selfie-couples database migration.";
+    if(["Pairings changed. Refresh before saving.","Unavailable partner or Islander"].includes(e.message))return e.message;
+    return "Cannot confirm Villa pairings. Check the registry connection and refresh.";
+  }
   const known=["Wrong storage key","Stale revision","Slot state changed","File changed","Unauthorized","Unknown bot",
     "Confirmation required","Reference set changed, incomplete or already authorized. Review and retry.",
     "Missing or invalid 32-byte registry key","Invalid database URL. Use node tools/start-picker.cjs"];

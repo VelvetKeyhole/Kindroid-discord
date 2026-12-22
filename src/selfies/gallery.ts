@@ -7,6 +7,7 @@ import {selfieRoster} from "./roster";
 const guild="1543388507756691548", villa=groups.island.futureChannel;
 const adrian="1549569676244287598";
 const islanders=new Map([...selfieRoster].filter(([id,kin])=>kin.channel===villa || id===adrian));
+export const villaKin=(id:string)=>islanders.has(id);
 export const galleryAdmin="1549286701933789214";
 
 export function galleryId(){
@@ -25,6 +26,24 @@ export async function setEliminated(db:Database,bot:string,admin:string,eliminat
   if(!islanders.has(bot))throw Error("Unknown Islander");
   if(eliminated)await db.query("INSERT INTO selfie_private.eliminated_islanders(bot_id,changed_by) VALUES ($1,$2) ON CONFLICT DO NOTHING",[bot,admin]);
   else await db.query("DELETE FROM selfie_private.eliminated_islanders WHERE bot_id=$1",[bot]);
+}
+
+// Return only an eligible pair, never infer an assignment from chat or a prompt.
+export async function currentPair(db:Database,bot:string){
+  if(!villaKin(bot))return;
+  const {rows:[pair]}=await db.query(`WITH match AS (
+    SELECT CASE WHEN islander=$1 THEN partner ELSE islander END AS other_id
+    FROM selfie_private.villa_couples WHERE islander=$1 OR partner=$1)
+    SELECT p.bot_id AS partner, p.member_name IS NOT NULL AS human,
+      i.revision, p.revision AS other_revision
+    FROM match JOIN selfie_private.identities p ON p.bot_id=other_id
+    JOIN selfie_private.identities i ON i.bot_id=$1
+    WHERE i.member_name IS NULL AND i.generation_revision=i.revision AND p.generation_revision=p.revision
+      AND (p.member_name IS NULL OR (p.opted_in_at IS NOT NULL AND p.speakeasy_consent_at IS NOT NULL))
+      AND NOT EXISTS(SELECT FROM selfie_private.eliminated_islanders WHERE bot_id IN ($1,p.bot_id))
+      AND (SELECT count(*) FROM selfie_private.refs WHERE bot_id IN ($1,p.bot_id)
+        AND slot IN ('face','body') AND retired_at IS NULL)=4`,[bot]);
+  if(pair && (pair.human ? !selfieRoster.has(pair.partner) : villaKin(pair.partner)))return pair;
 }
 
 // Require explicit read-only defaults. Reject role overrides and individual

@@ -44,7 +44,7 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   const guildId="1543388507756691548";
   const posts=[],completed=[],offers=[];
   const gallery="111111111111111111";
-  let eliminated=false;
+  let eliminated=false,partner;
   const env={...process.env};
   process.env.BEYOND_THE_VILLA_CHANNEL_ID=gallery;
   t.after(()=>{process.env=env;});
@@ -56,6 +56,7 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
       send:async payload=>{assert.deepEqual(payload.allowedMentions.parse,[]);posts.push([channel,payload.files[0].metadata,payload.content]);return {createdAt:new Date()};}})}}}}));
   const db={connect:async()=>({query(){},release(){}}),query:async(sql,args)=>{
     if(sql.startsWith("SELECT bot_id FROM selfie_private.eliminated_islanders"))return {rows:eliminated?[{bot_id:a}]:[]};
+    if(sql.includes("villa_couples"))return {rows:partner?[{partner,revision:1,other_revision:1}]:[]};
     if(sql.includes("FROM held"))return {rows:[{reason:"eligible"}]};
     if(sql.includes("proactive_control"))return {rowCount:1};
     return {rows:args.slice(0,2).filter(Boolean).map(bot_id=>({bot_id,revision:1}))};
@@ -71,8 +72,9 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
       caption:solo?"Found my muse.":"You owe me a clean apron."})};
   });
   t.mock.method(require("../dist/selfies/generation"),"generateSelfie",async(_,key,id,req)=>{
+    if(req.kind==="couple")assert.equal(req.companions[0].bot,b);
     assert.equal(req.details,"painting");
-    assert.equal(req.direction,req.kind==="solo"
+    assert.equal(req.direction,req.kind!=="social"
       ?"Styling: indigo linen, hair swept back\nEnvironment: rooftop at dusk\nCamera: low angle full length"
       :"Styling: yellow apron\nEnvironment: sunlit workshop\nCamera: over the shoulder");
     return {attachment:Buffer.from("fixture"),metadata:[id,req.kind,req.requester]};
@@ -110,5 +112,8 @@ test("independent solo decisions and unsampled direct social delivery",async t=>
   await offerSocial(reply);
   assert.deepEqual(offers.slice(4),[b,b]);
   assert.equal(posts.length,3);
+  partner=b;
+  await offerSolo(accounts[0].client,"painting");
+  assert.deepEqual(posts.at(-1),[channelId,[a,"couple",a],"Found my muse."]);
   assert.equal(directPartner({...ordinary,content:"Carl and Vincent"} ,b,"Hey"),undefined);
 });

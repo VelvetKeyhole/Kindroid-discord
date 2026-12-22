@@ -4,10 +4,10 @@ import type {Pool} from "pg";
 import type {BotConfig,ConversationMessage} from "../types";
 import {callKindroidAI} from "../kindroidAPI";
 import {conversationSetting} from "../proactive";
-import {sensitiveContext} from "../autonomy";
+import {groups,sensitiveContext} from "../autonomy";
 import {selfieRoster} from "./roster";
 import {generateSelfie,kinSlot,ReservationDenied} from "./generation";
-import {galleryAccess,galleryId,photoDestination} from "./gallery";
+import {currentPair,villaKin,galleryAccess,galleryId,photoDestination} from "./gallery";
 import {finishDelivery} from "./members";
 
 type Account={client:Client;config:BotConfig};
@@ -50,7 +50,7 @@ export function directPartner(m:Message,bot:string,reply:string){
   return m.author.id;
 }
 
-export async function decide(config:BotConfig,bot:string,exchange?:Exchange,ask=callKindroidAI,report:(reason:string)=>void=()=>{},activity?:string,beyond=false){
+export async function decide(config:BotConfig,bot:string,exchange?:Exchange,ask=callKindroidAI,report:(reason:string)=>void=()=>{},activity?:string,beyond=false,couple=false){
   const kin=selfieRoster.get(bot)!;
   const setting=beyond?"Beyond the Villa, away from the active villa":conversationSetting(kin.channel);
   const context:ConversationMessage[]=[];
@@ -58,7 +58,8 @@ export async function decide(config:BotConfig,bot:string,exchange?:Exchange,ask=
     {username:kin.name,text:exchange.reply});
   if(exchange?.previous)context.reverse();
   const instruction="Discord context: "+setting+(activity?" Your current public activity: "+activity:"")+". Decide privately as yourself whether you genuinely want to post a spontaneous public photograph. "+
-    (exchange?"Everyday chat, jokes, shared activities or simply hanging out are good reasons to share a photo. No special occasion or request is needed. Choose what feels natural to you, including SKIP. If the partner is ambiguous or another person is involved, skip. Depict only you and that speaker in a scene related to the exchange. ":
+    (couple?"Choose a fresh moment with your officially assigned Villa partner, just the two of you. Draw on the current Villa activity and your relationship without assuming physical intimacy. Describe the primary subject and partner separately. ":
+    exchange?"Everyday chat, jokes, shared activities or simply hanging out are good reasons to share a photo. No special occasion or request is needed. Choose what feels natural to you, including SKIP. If the partner is ambiguous or another person is involved, skip. Depict only you and that speaker in a scene related to the exchange. ":
       "Choose an interesting moment and activity that express your personality. You alone, with no other people. ")+
     "Use this context as inspiration. Choose any fitting location, even beyond your usual surroundings or occupation. "+
     "Design a distinctive look for the occasion: clothing, colors, fabrics, accessories and hair styling that retain your identity. "+
@@ -90,20 +91,23 @@ export async function decide(config:BotConfig,bot:string,exchange?:Exchange,ask=
 export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
   const eligible=accounts.filter(a=>a.client.user && selfieRoster.has(a.client.user.id));
   const busy=new Set<string>();
-  async function attempt(account:Account,exchange?:Exchange,activity?:string){
+  async function attempt(account:Account,exchange?:Exchange,activity?:string,couple=false){
     const {client,config}=account;
-    const kind=exchange?"social":"solo";
+    const kind=couple?"couple":exchange?"social":"solo";
     const log=(reason:string)=>console.info("[kin-photo]",kind,client.user?.id,reason);
     log("evaluated");
     if(!client.isReady() || !process.env.OPENAI_API_KEY) return log("client_or_key_unavailable");
     const bot=client.user.id;
+    const pair=couple?await currentPair(pool,bot):undefined;
+    if(couple && !pair)return log("no_eligible_pair");
     const destination=await photoDestination(pool,bot);
+    if(couple && destination!==groups.island.futureChannel)return log("route_changed");
     if(!destination)return log("gallery_unconfigured");
     const beyond=destination===galleryId();
     if(beyond && exchange)return log("eliminated_solo_only");
     const channel=client.channels.cache.get(destination);
     if(channel?.type!==ChannelType.GuildText || channel.guildId!==guild) return log("channel_unavailable");
-    const partner=exchange && directPartner(exchange.message,bot,exchange.reply);
+    const partner=pair?.partner ?? (exchange && directPartner(exchange.message,bot,exchange.reply));
     if(exchange && !partner)return log("not_direct_or_sensitive");
     const permitted=()=>client.isReady() && (!beyond || galleryAccess(client)==="ready") && channel.permissionsFor(client.user)?.has(["ViewChannel","SendMessages","AttachFiles"]);
     if(!permitted())return log("permissions");
@@ -114,7 +118,7 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
     try {
       if(!await kinSlot(pool,bot,kind,undefined,log))return;
       if(!(await pool.query("SELECT singleton FROM proactive_control WHERE singleton AND NOT paused")).rowCount) return log("proactive_pause");
-      const {rows}=await pool.query(`SELECT bot_id,revision FROM selfie_private.identities i
+      const {rows}=pair ? {rows:[{bot_id:bot,revision:pair.revision},{bot_id:partner,revision:pair.other_revision}]} : await pool.query(`SELECT bot_id,revision FROM selfie_private.identities i
         WHERE (bot_id=$1 OR (bot_id=$2 AND member_name IS NOT NULL AND opted_in_at IS NOT NULL AND social_consent_at IS NOT NULL
           AND ($3::text IS NULL OR gallery_consent_channel=$3)))
         AND generation_revision=revision AND (SELECT count(*) FROM selfie_private.refs r
@@ -123,11 +127,16 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
       if(rows.length!==(partner?2:1))return log("member_consent_or_references");
       stage="decision";
       log("offered");
-      const decision=await decide(config,bot,exchange,callKindroidAI,log,activity,beyond);
+      const decision=await decide(config,bot,exchange,callKindroidAI,log,activity,beyond,couple);
       if(!decision)return;
       const {scene,caption}=decision;
       log("accepted");
-      const stillRouted=async()=>permitted() && await photoDestination(pool,bot)===destination;
+      const stillRouted=async()=>{
+        if(!permitted() || await photoDestination(pool,bot)!==destination)return false;
+        if(!pair)return true;
+        const fresh=await currentPair(pool,bot);
+        return fresh?.partner===partner && fresh?.revision===pair.revision && fresh?.other_revision===pair.other_revision;
+      };
       if(!await stillRouted())return log("route_changed");
       stage="generation";
       const requestId=exchange?.message.id??String(Date.now())+randomInt(100000,1000000);
@@ -135,7 +144,7 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
       let file;
       try {
         file=await generateSelfie({query:db.query.bind(db)},key,bot,{
-          bot,kind,requestId,admin:false,requester:partner||bot,details:scene,direction:decision.direction,
+          bot,kind,requestId,admin:false,requester:couple?bot:partner||bot,details:scene,direction:decision.direction,
           galleryChannel:beyond && partner?destination:undefined,
           revision:rows.find(r=>r.bot_id===bot).revision,
           companions:partner?[{bot:partner,revision:rows.find(r=>r.bot_id===partner).revision}]:[]
@@ -161,7 +170,14 @@ export function startPhotos(accounts:Account[],pool:Pool,key:Buffer){
       else console.warn("[kin-photo] opportunity failed",kind,bot,stage);
     } finally { busy.delete(bot); }
   }
-  for(const account of eligible) handlers.set(account.client,(exchange,activity)=>
-    attempt(account,exchange,activity).catch(()=>console.warn("[kin-photo] opportunity unavailable")));
+  // Reuse the existing activity event. Serialize new couple work across bots.
+  let queue=Promise.resolve();
+  for(const account of eligible) handlers.set(account.client,async(exchange,activity)=>{
+    await attempt(account,exchange,activity).catch(()=>console.warn("[kin-photo] opportunity unavailable"));
+    if(exchange || !villaKin(account.client.user!.id))return;
+    queue=queue.then(()=>attempt(account,undefined,activity,true))
+      .catch(()=>console.warn("[kin-photo] couple unavailable"));
+    await queue;
+  });
   console.info("[kin-photo] eligible",eligible.length);
 }
