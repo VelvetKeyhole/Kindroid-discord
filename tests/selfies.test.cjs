@@ -489,14 +489,13 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
       assert.ok(await kinSlot(db,vincent,extra.kind));
       await generateSelfie(db,key,vincent,extra);
       await finishDelivery(db,extra.requestId,true);
-      assert.ok(await kinSlot(db,vincent,extra.kind));
+      assert.equal(await kinSlot(db,vincent,extra.kind),extra.kind==="social");
     }
     await setEliminated(db,vincent,actor,true);
-    assert.ok(await kinSlot(db,vincent,"solo"));
+    assert.equal(await kinSlot(db,vincent,"solo"),false);
     assert.equal(await kinSlot(db,vincent,"social"),false);
     const third={...solo,details:"Baking bread",requestId:"888888888888888900"};
-    await generateSelfie(db,key,vincent,third);
-    await finishDelivery(db,third.requestId,true);
+    await assert.rejects(reserve(db,third),/unavailable/);
     await db.close();
     db=new PGlite(folder);
     assert.equal(await kinSlot(db,vincent,"solo"),false);
@@ -517,7 +516,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     assert.ok(await kinSlot(db,vincent,"solo"));
     assert.equal(await kinSlot(db,vincent,"social"),false);
     await setEliminated(db,vincent,actor,false);
-    for(const requestId of ["888888888888888901","888888888888888902","888888888888888903"]){
+    for(const requestId of ["888888888888888901","888888888888888902"]){
       await generateSelfie(db,key,vincent,{...solo,requestId,details:"Coffee "+requestId});
       await finishDelivery(db,requestId,true);
     }
@@ -589,7 +588,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
     assert.ok(await kinSlot(db,vincent,"couple"));
     const held=await db.query("SELECT reserved_cents,delivery_pending,delivered_at FROM selfie_private.requests WHERE request_id=$1",[atLimit.requestId]);
     assert.deepEqual(held.rows,[{reserved_cents:25,delivery_pending:false,delivered_at:null}]);
-    for(let i=0;i<3;i++){
+    for(let i=0;i<2;i++){
       const requestId="88888888888888891"+i;
       assert.ok(await kinSlot(db,vincent,"couple"));
       await generateSelfie(db,key,vincent,{...couple,requestId,details:"Couple at the pool "+i});
@@ -614,7 +613,7 @@ test("encrypted admin registry, revision isolation, restart and locked generatio
   }
 });
 
-test("independent Chicago daily limits: active Villa 3/6/2, other 3/6/0, eliminated 3/0/0",async t=>{
+test("independent Chicago daily limits: active Villa 2/6/1, other 2/6/0, eliminated 2/0/0",async t=>{
   const db=new PGlite();
   t.after(()=>db.close());
   const {kinSlot}=require("../dist/selfies/generation");
@@ -632,7 +631,7 @@ test("independent Chicago daily limits: active Villa 3/6/2, other 3/6/0, elimina
   for(const id of eliminated)await db.query("INSERT INTO selfie_private.eliminated_islanders VALUES ($1)",[id]);
   for(const [bot,kin] of selfieRoster){
     const activeVilla=!eliminated.has(bot) && kin.channel==="1575498734324818000";
-    const limits={solo:3,social:eliminated.has(bot)?0:6,couple:activeVilla?2:0};
+    const limits={solo:2,social:eliminated.has(bot)?0:6,couple:activeVilla?1:0};
     for(const [kind,limit] of Object.entries(limits)){
       for(let count=0;count<limit;count++){
         assert.ok(await kinSlot(db,bot,kind));
@@ -643,7 +642,14 @@ test("independent Chicago daily limits: active Villa 3/6/2, other 3/6/0, elimina
       assert.equal(reason,"daily_limit");
     }
   }
-  assert.equal((await db.query("SELECT count(*)::int n FROM selfie_private.requests")).rows[0].n,130);
+  assert.equal((await db.query("SELECT count(*)::int n FROM selfie_private.requests")).rows[0].n,107);
+  // Simulate deliveries already made under the previous 3 solo / 2 couple limits.
+  const active="1565179790552604762";
+  await db.query("INSERT INTO selfie_private.requests(bot_id,kin_photo) VALUES ($1,'solo'),($1,'couple')",[active]);
+  const history=async()=> (await db.query("SELECT * FROM selfie_private.requests ORDER BY bot_id,kin_photo,delivered_at")).rows;
+  const before=await history();
+  for(const kind of ["solo","couple"])assert.equal(await kinSlot(db,active,kind),false);
+  assert.deepEqual(await history(),before);
   await db.exec("UPDATE selfie_private.requests SET delivered_at=now()-interval '1 day'");
   for(const kind of ["solo","social","couple"])assert.ok(await kinSlot(db,"1565179790552604762",kind));
 });

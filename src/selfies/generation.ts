@@ -116,10 +116,10 @@ export async function kinSlot(db:Database,bot:string,kind:"social"|"solo"|"coupl
     SELECT CASE
       WHEN EXISTS(SELECT FROM held WHERE bot_id=$1 AND kin_photo=$2 AND delivery_pending) THEN 'delivery_pending'
       WHEN (SELECT count(*) FROM held WHERE bot_id=$1 AND kin_photo=$2) >=
-        CASE WHEN $2='solo' THEN 3
+        CASE WHEN $2='solo' THEN 2
           WHEN EXISTS(SELECT FROM selfie_private.eliminated_islanders WHERE bot_id=$1) THEN 0
           WHEN $2='social' THEN 6
-          WHEN $2='couple' AND $4 THEN 2
+          WHEN $2='couple' AND $4 THEN 1
           ELSE 0 END THEN 'daily_limit'
       WHEN EXISTS(SELECT FROM selfie_private.requests WHERE bot_id=$1 AND scene_hash=$3
         AND delivered_at>now()-interval '7 days') THEN 'repeat_scene'
